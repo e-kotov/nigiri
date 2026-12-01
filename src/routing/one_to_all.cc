@@ -23,13 +23,14 @@ day_idx_t make_base(timetable const& tt, unixtime_t start_time) {
                        .count()};
 }
 
-template <direction SearchDir, bool Rt>
-void run_raptor(raptor<SearchDir, Rt, kVias, search_mode::kOneToAll>&& algo,
-                timetable const& tt,
-                rt_timetable const* rtt,
-                unixtime_t const& start_time,
-                unixtime_t const worst_time_at_dest,
-                query const& q) {
+template <direction SearchDir, bool Rt, bool Preds>
+void run_raptor(
+    raptor<SearchDir, Rt, kVias, search_mode::kOneToAll, Preds>&& algo,
+    timetable const& tt,
+    rt_timetable const* rtt,
+    unixtime_t const& start_time,
+    unixtime_t const worst_time_at_dest,
+    query const& q) {
   auto results = pareto_set<journey>{};
   algo.next_start_time();
   for (auto const& s : q.start_) {
@@ -71,17 +72,16 @@ void finish_one_to_all(delta_t const worst_at_dest, raptor_state& state) {
   }
 }
 
-template <direction SearchDir, bool Rt>
-raptor_state one_to_all(timetable const& tt,
-                        rt_timetable const* rtt,
-                        query const& q) {
+template <direction SearchDir, bool Rt, bool Preds = false>
+void one_to_all(timetable const& tt,
+                rt_timetable const* rtt,
+                query const& q,
+                raptor_state& state) {
   utl::verify(std::holds_alternative<unixtime_t>(q.start_time_),
               "Start-time must be a time point (unixtime_t)");
   utl::verify(q.via_stops_.empty(),
               "One-to-All search not supported with vias");
   auto const& start_time = std::get<unixtime_t>(q.start_time_);
-
-  auto state = raptor_state{};
 
   auto is_dest = bitvec{rtt == nullptr ? tt.n_locations() : rtt->n_locations()};
   auto is_via = std::array<bitvec, kMaxVias>{};
@@ -91,7 +91,7 @@ raptor_state one_to_all(timetable const& tt,
   auto const base = make_base(tt, start_time);
   auto const is_wheelchair = q.prf_idx_ == kWheelchairProfile;
 
-  auto r = raptor<SearchDir, Rt, kVias, search_mode::kOneToAll>{
+  auto r = raptor<SearchDir, Rt, kVias, search_mode::kOneToAll, Preds>{
       tt,
       rtt,
       state,
@@ -116,19 +116,31 @@ raptor_state one_to_all(timetable const& tt,
   auto const worst_at_dest = r.to_delta(worst_time_at_dest);
   run_raptor(std::move(r), tt, rtt, start_time, worst_time_at_dest, q);
   finish_one_to_all<SearchDir>(worst_at_dest, state);
-
-  return state;
 }
 
 template <direction SearchDir>
 raptor_state one_to_all(timetable const& tt,
                         rt_timetable const* rtt,
                         query const& q) {
+  auto state = raptor_state{};
   if (rtt == nullptr) {
-    return one_to_all<SearchDir, false>(tt, rtt, q);
+    one_to_all<SearchDir, false>(tt, rtt, q, state);
   } else {
-    return one_to_all<SearchDir, true>(tt, rtt, q);
+    one_to_all<SearchDir, true>(tt, rtt, q, state);
   }
+  return state;
+}
+
+void one_to_all_with_predecessors(timetable const& tt,
+                                  query const& q,
+                                  raptor_state& state) {
+  one_to_all<direction::kForward, false, true>(tt, nullptr, q, state);
+}
+
+raptor_state one_to_all_with_predecessors(timetable const& tt, query const& q) {
+  auto state = raptor_state{};
+  one_to_all_with_predecessors(tt, q, state);
+  return state;
 }
 
 fastest_offset get_fastest_one_to_all_offsets(timetable const& tt,

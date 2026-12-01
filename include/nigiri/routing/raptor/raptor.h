@@ -4,7 +4,11 @@
 #include <cstdlib>
 #include <limits>
 #include <span>
+#include <type_traits>
+#include <variant>
 #include <vector>
+
+#include "utl/verify.h"
 
 #include "nigiri/common/delta_t.h"
 #include "nigiri/location_routes.h"
@@ -27,13 +31,22 @@ namespace nigiri::routing {
 
 enum class search_mode { kOneToOne, kOneToAll };
 
+// WithPredecessors: record the predecessors of a forward one-to-all search
+// without real-time data and vias in state.one_to_all_preds_ (see
+// raptor_state.h). Off by default; the default instantiations are unchanged.
 template <direction SearchDir,
           bool Rt,
           via_offset_t Vias,
-          search_mode SearchMode>
+          search_mode SearchMode,
+          bool WithPredecessors = false>
 struct raptor {
   using algo_state_t = raptor_state;
   using algo_stats_t = raptor_stats;
+
+  static constexpr auto const kPreds = WithPredecessors;
+  static_assert(!kPreds || (SearchDir == direction::kForward && !Rt &&
+                            Vias == 0U && SearchMode == search_mode::kOneToAll),
+                "predecessors: forward one-to-all without RT and vias only");
 
   struct transport_times {
     delta_t first_dep_{0};
@@ -115,6 +128,15 @@ struct raptor {
 
     if constexpr (SearchMode == search_mode::kOneToAll) {
       state_.one_to_all_arrivals_.resize(kMaxTransfers + 2U, n_locations_);
+    }
+    if constexpr (kPreds) {
+      // Only the plain one-to-all relaxations are recorded: no destinations
+      // (their arrivals are written to further locations), no intermodal
+      // targets.
+      utl::verify(
+          is_dest_.none() && dist_to_dest.empty() && td_dist_to_dest.empty(),
+          "one-to-all predecessors: no destinations allowed");
+      state_.one_to_all_preds_.resize(n_locations_);
     }
     reset_arrivals();
 
@@ -199,6 +221,12 @@ struct raptor {
   }
 
   void next_start_time() {
+    if constexpr (kPreds) {
+      // Round times persist across start times (range search) while tmp_
+      // does not: recorded parents would then mix two searches.
+      utl::verify(!started_, "one-to-all predecessors: one start time only");
+      started_ = true;
+    }
     utl::fill(best_, kInvalidArray);
     utl::fill(tmp_, kInvalidArray);
     utl::fill(state_.prev_station_mark_.blocks_, 0U);
@@ -229,6 +257,11 @@ struct raptor {
       std::array<unixtime_t, kMaxTransfers + 2U> const& worst_time_at_dest,
       pareto_set<journey>& results) {
     auto const end_k = std::min(max_transfers, kMaxTransfers) + 2U;
+
+    if constexpr (kPreds) {
+      utl::verify(bounds_last_k_ == 0U,
+                  "one-to-all predecessors: no bounds allowed");
+    }
 
     for (auto k = 0U; k != time_at_dest_.size(); ++k) {
       time_at_dest_[k] =
@@ -743,12 +776,24 @@ private:
 
       // Take best over all transport arrivals.
       auto& by_transport = state_.one_to_all_arrivals_[k][to_idx(base)];
+      if constexpr (kPreds) {
+        if (is_better(tmp_[i][Vias], by_transport)) {
+          state_.one_to_all_preds_.arrival_[k][to_idx(base)] = {
+              l, state_.one_to_all_preds_.tmp_round_[i], false};
+        }
+      }
       by_transport = get_best(by_transport, tmp_[i][Vias]);
 
       // Take best over all walk arrivals.
       // (also contains unqualified transfer rule sides)
       if (base == l) {
         auto& at_stop = state_.one_to_all_arrivals_[k][i];
+        if constexpr (kPreds) {
+          if (is_better(round_times_[k][i][Vias], at_stop)) {
+            state_.one_to_all_preds_.arrival_[k][i] = {
+                l, static_cast<std::uint8_t>(k), true};
+          }
+        }
         at_stop = get_best(at_stop, round_times_[k][i][Vias]);
       }
     }
@@ -782,6 +827,10 @@ private:
                 clamp(tmp_time + transfer_time + dir(stay.count()));
             if (bounds_last_k_ == 0U &&
                 is_better(fp_target_time, best_[i][target_v])) {
+              if constexpr (kPreds) {
+                record_walk(k, i, i, fp_target_time,
+                            one_to_all_walk_pred::kTransfer);
+              }
               round_times_[k][i][target_v] =
                   get_best(fp_target_time, round_times_[k][i][target_v]);
             }
@@ -807,6 +856,10 @@ private:
             }
 
             ++stats_.n_earliest_arrival_updated_by_footpath_;
+            if constexpr (kPreds) {
+              record_walk(k, i, i, fp_target_time,
+                          one_to_all_walk_pred::kTransfer);
+            }
             round_times_[k][i][target_v] = fp_target_time;
             best_[i][target_v] = fp_target_time;
             state_.station_mark_.set(i, true);
@@ -884,6 +937,10 @@ private:
                               stay.count()));
                 if (bounds_last_k_ == 0U &&
                     is_better(fp_target_time, best_[target][target_v])) {
+                  if constexpr (kPreds) {
+                    record_walk(k, i, target, fp_target_time,
+                                one_to_all_walk_pred::kFootpath);
+                  }
                   round_times_[k][target][target_v] = get_best(
                       fp_target_time, round_times_[k][target][target_v]);
                 }
@@ -923,6 +980,10 @@ private:
                       to_unix(fp_target_time), v, target_v, stay);
 
                   ++stats_.n_earliest_arrival_updated_by_footpath_;
+                  if constexpr (kPreds) {
+                    record_walk(k, i, target, fp_target_time,
+                                one_to_all_walk_pred::kFootpath);
+                  }
                   round_times_[k][target][target_v] = fp_target_time;
                   best_[target][target_v] = fp_target_time;
                   state_.station_mark_.set(target, true);
@@ -1308,6 +1369,9 @@ private:
     auto et_times_cache =
         std::array<std::array<transport_times, Vias + 1>, Vias + 1>{};
     auto const n_stops = stop_seq.size();
+    // Predecessors only (Vias == 0): stop index where et[0][0] was boarded.
+    [[maybe_unused]] auto et_board =
+        std::conditional_t<kPreds, stop_idx_t, std::monostate>{};
 
     auto const rt = tt_.route_times_[r];
     auto const* const offsets = &tt_.pattern_offsets_[rt.pattern_start_];
@@ -1428,6 +1492,14 @@ private:
                 loc{tt_, stp.location_idx()});
 
             ++stats_.n_earliest_arrival_updated_by_route_;
+            if constexpr (kPreds) {
+              if (is_better(by_transport, tmp_[l_idx][cs])) {
+                state_.one_to_all_preds_.ride_[k][l_idx] = {
+                    ride.t_idx_, ride.day_, et_board, stop_idx};
+                state_.one_to_all_preds_.tmp_round_[l_idx] =
+                    static_cast<std::uint8_t>(k);
+              }
+            }
             tmp_[l_idx][cs] = get_best(by_transport, tmp_[l_idx][cs]);
             state_.station_mark_.set(l_idx, true);
             if (is_better(by_transport, current_best[cs])) {
@@ -1482,6 +1554,9 @@ private:
                    et_time_at_stop))) {
             fresh = new_et;
             et_times_cache[v][0] = new_times;
+            if constexpr (kPreds) {
+              et_board = stop_idx;
+            }
             trace("┊ │k={} v={}    update et: time_at_stop={}\n", k, v,
                   to_unix(et_time_at_stop));
           } else if (new_et.is_valid()) {
@@ -1625,6 +1700,20 @@ private:
 
   bool is_intermodal_dest() const { return !dist_to_end_.empty(); }
 
+  // Predecessors: round_times_[k][to] is about to become min(itself, t) after
+  // the ride arrival at `from` (tmp_) plus a transfer or footpath.
+  void record_walk(unsigned const k,
+                   std::size_t const from,
+                   std::size_t const to,
+                   delta_t const t,
+                   one_to_all_walk_pred::kind const kind) {
+    if (is_better(t, round_times_[k][to][0U])) {
+      state_.one_to_all_preds_.walk_[k][to] = {
+          location_idx_t{static_cast<location_idx_t::value_t>(from)},
+          state_.one_to_all_preds_.tmp_round_[from], kind};
+    }
+  }
+
   void update_time_at_dest(unsigned const k, delta_t const t) {
     if constexpr (SearchMode == search_mode::kOneToAll) {
       return;
@@ -1663,6 +1752,8 @@ private:
   bool no_compulsory_reservation_;
   bool is_wheelchair_;
   transfer_time_settings transfer_time_settings_;
+  [[no_unique_address]] std::conditional_t<kPreds, bool, std::monostate>
+      started_{};
 };
 
 }  // namespace nigiri::routing

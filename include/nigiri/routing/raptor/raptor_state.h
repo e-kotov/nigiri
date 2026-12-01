@@ -12,12 +12,63 @@
 #include "nigiri/common/delta_t.h"
 #include "nigiri/common/flat_matrix_view.h"
 #include "nigiri/routing/limits.h"
+#include "nigiri/types.h"
 
 namespace nigiri {
 struct timetable;
 }
 
 namespace nigiri::routing {
+
+// Predecessors of a one-to-all search (raptor<kForward, false, 0, kOneToAll,
+// true>, see one_to_all_with_predecessors). Rows are rounds (kMaxTransfers +
+// 2), columns locations. An entry is written on every strict improvement of
+// the value it explains and never cleared: it is meaningful exactly where that
+// value is valid (not kInvalid) in the same search.
+struct one_to_all_ride_pred {
+  // Explains a ride arrival at location l in round k (raptor tmp_ improved in
+  // round k): transport t_ (first day day_) boarded at stop index board_ of
+  // its route, where it uses the round k - 1 arrival (round_times_), and left
+  // at stop index alight_ (location l).
+  transport_idx_t t_;
+  day_idx_t day_;
+  stop_idx_t board_;
+  stop_idx_t alight_;
+};
+
+struct one_to_all_walk_pred {
+  enum kind : std::uint8_t { kTransfer, kFootpath };
+  // Explains round_times_[k][l] for k >= 1: the ride arrival of round
+  // ride_round_ at from_ (one_to_all_ride_pred row ride_round_) plus the
+  // transfer time at from_ (kTransfer, from_ == l) or the footpath from_ -> l
+  // (kFootpath). Round 0 values are the starts (add_start).
+  location_idx_t from_;
+  std::uint8_t ride_round_;
+  kind kind_;
+};
+
+struct one_to_all_arrival_pred {
+  // Explains one_to_all_arrivals_[k][l]: the ride arrival of round round_ at
+  // src_ (a location whose base is l; by_walk_ = false), or round_times_[k][l]
+  // (by_walk_ = true, src_ == l, round_ == k).
+  location_idx_t src_;
+  std::uint8_t round_;
+  bool by_walk_;
+};
+
+struct one_to_all_preds {
+  void resize(unsigned const n_locations) {
+    ride_.resize(kMaxTransfers + 2U, n_locations);
+    walk_.resize(kMaxTransfers + 2U, n_locations);
+    arrival_.resize(kMaxTransfers + 2U, n_locations);
+    tmp_round_.resize(n_locations);
+  }
+
+  cista::raw::flat_matrix<one_to_all_ride_pred> ride_;
+  cista::raw::flat_matrix<one_to_all_walk_pred> walk_;
+  cista::raw::flat_matrix<one_to_all_arrival_pred> arrival_;
+  std::vector<std::uint8_t> tmp_round_;  // round of the current tmp_ value
+};
 
 struct raptor_state {
   raptor_state() = default;
@@ -109,6 +160,7 @@ struct raptor_state {
   bitvec prev_station_mark_;
   bitvec route_mark_;
   bitvec rt_transport_mark_;
+  one_to_all_preds one_to_all_preds_;  // filled only on request (see above)
 };
 
 }  // namespace nigiri::routing

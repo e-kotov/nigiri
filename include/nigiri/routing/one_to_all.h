@@ -24,6 +24,17 @@ raptor_state one_to_all(timetable const& tt,
                         rt_timetable const* rtt,
                         query const& q);
 
+// Forward one-to-all search without real-time data that also records the
+// predecessors of every arrival in state.one_to_all_preds_ (see
+// raptor_state.h). Arrivals are those of one_to_all<kForward>(tt, nullptr, q).
+raptor_state one_to_all_with_predecessors(timetable const&, query const&);
+
+// The same into a caller-owned state (reused across searches: the recorded
+// predecessors are not cleared, every valid arrival has its own).
+void one_to_all_with_predecessors(timetable const&,
+                                  query const&,
+                                  raptor_state&);
+
 fastest_offset get_fastest_one_to_all_offsets(timetable const& tt,
                                               raptor_state const& state,
                                               direction,
