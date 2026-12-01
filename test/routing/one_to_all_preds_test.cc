@@ -402,10 +402,10 @@ TEST(one_to_all_preds, reused_state_equals_fresh) {
           x = {transport_idx_t{1U}, day_idx_t{1U}, 0U, 1U};
         }
         for (auto& x : p.walk_.entries_) {
-          x = {location_idx_t{0U}, 1U, one_to_all_walk_pred::kFootpath};
+          x = {location_idx_t{0U}, 0U, 1U, one_to_all_walk_pred::kFootpath};
         }
         for (auto& x : p.arrival_.entries_) {
-          x = {location_idx_t{0U}, 1U, false};
+          x = {location_idx_t{0U}, 0U, 1U, false};
         }
         utl::fill(p.tmp_round_, std::uint8_t{1U});
       }

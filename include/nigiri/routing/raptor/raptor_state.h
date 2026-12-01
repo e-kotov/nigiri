@@ -36,6 +36,11 @@ struct one_to_all_ride_pred {
   stop_idx_t alight_;
 };
 
+// Ties: among parents giving the same value, the one with the smallest key_
+// is kept. A ride arrival's key is the order in which its location was first
+// improved by a ride in that round (route scan order); a transfer or
+// footpath has key 2 * (that order of its source) + (0 transfer, 1
+// footpath); at a base location rides come before the walk arrival.
 struct one_to_all_walk_pred {
   enum kind : std::uint8_t { kTransfer, kFootpath };
   // Explains round_times_[k][l] for k >= 1: the ride arrival of round
@@ -43,6 +48,7 @@ struct one_to_all_walk_pred {
   // transfer time at from_ (kTransfer, from_ == l) or the footpath from_ -> l
   // (kFootpath). Round 0 values are the starts (add_start).
   location_idx_t from_;
+  std::uint32_t key_;
   std::uint8_t ride_round_;
   kind kind_;
 };
@@ -52,6 +58,7 @@ struct one_to_all_arrival_pred {
   // src_ (a location whose base is l; by_walk_ = false), or round_times_[k][l]
   // (by_walk_ = true, src_ == l, round_ == k).
   location_idx_t src_;
+  std::uint32_t key_;
   std::uint8_t round_;
   bool by_walk_;
 };
@@ -62,12 +69,14 @@ struct one_to_all_preds {
     walk_.resize(kMaxTransfers + 2U, n_locations);
     arrival_.resize(kMaxTransfers + 2U, n_locations);
     tmp_round_.resize(n_locations);
+    touch_.resize(n_locations);
   }
 
   cista::raw::flat_matrix<one_to_all_ride_pred> ride_;
   cista::raw::flat_matrix<one_to_all_walk_pred> walk_;
   cista::raw::flat_matrix<one_to_all_arrival_pred> arrival_;
   std::vector<std::uint8_t> tmp_round_;  // round of the current tmp_ value
+  std::vector<std::uint32_t> touch_;  // first ride improvement in that round
 };
 
 struct raptor_state {

@@ -777,9 +777,15 @@ private:
       // Take best over all transport arrivals.
       auto& by_transport = state_.one_to_all_arrivals_[k][to_idx(base)];
       if constexpr (kPreds) {
-        if (is_better(tmp_[i][Vias], by_transport)) {
-          state_.one_to_all_preds_.arrival_[k][to_idx(base)] = {
-              l, state_.one_to_all_preds_.tmp_round_[i], false};
+        auto& p = state_.one_to_all_preds_;
+        auto const t = tmp_[i][Vias];
+        if (t != kInvalid) {
+          auto const key = p.tmp_round_[i] == k ? p.touch_[i] : kNoKey;
+          auto& a = p.arrival_[k][to_idx(base)];
+          if (is_better(t, by_transport) ||
+              (t == by_transport && key < a.key_)) {
+            a = {l, key, p.tmp_round_[i], false};
+          }
         }
       }
       by_transport = get_best(by_transport, tmp_[i][Vias]);
@@ -791,7 +797,7 @@ private:
         if constexpr (kPreds) {
           if (is_better(round_times_[k][i][Vias], at_stop)) {
             state_.one_to_all_preds_.arrival_[k][i] = {
-                l, static_cast<std::uint8_t>(k), true};
+                l, kNoKey, static_cast<std::uint8_t>(k), true};
           }
         }
         at_stop = get_best(at_stop, round_times_[k][i][Vias]);
@@ -825,6 +831,12 @@ private:
           auto const relax = [&](int const transfer_time) {
             auto const fp_target_time =
                 clamp(tmp_time + transfer_time + dir(stay.count()));
+            if constexpr (kPreds) {  // a tie with this round's time
+              if (fp_target_time == round_times_[k][i][target_v]) {
+                record_walk(k, i, i, fp_target_time,
+                            one_to_all_walk_pred::kTransfer);
+              }
+            }
             if (bounds_last_k_ == 0U &&
                 is_better(fp_target_time, best_[i][target_v])) {
               if constexpr (kPreds) {
@@ -935,6 +947,12 @@ private:
                           dir(adjusted_transfer_time(transfer_time_settings_,
                                                      fp.duration().count()) +
                               stay.count()));
+                if constexpr (kPreds) {  // a tie with this round's time
+                  if (fp_target_time == round_times_[k][target][target_v]) {
+                    record_walk(k, i, target, fp_target_time,
+                                one_to_all_walk_pred::kFootpath);
+                  }
+                }
                 if (bounds_last_k_ == 0U &&
                     is_better(fp_target_time, best_[target][target_v])) {
                   if constexpr (kPreds) {
@@ -1494,10 +1512,13 @@ private:
             ++stats_.n_earliest_arrival_updated_by_route_;
             if constexpr (kPreds) {
               if (is_better(by_transport, tmp_[l_idx][cs])) {
-                state_.one_to_all_preds_.ride_[k][l_idx] = {
-                    ride.t_idx_, ride.day_, et_board, stop_idx};
-                state_.one_to_all_preds_.tmp_round_[l_idx] =
-                    static_cast<std::uint8_t>(k);
+                auto& p = state_.one_to_all_preds_;
+                p.ride_[k][l_idx] = {ride.t_idx_, ride.day_, et_board,
+                                     stop_idx};
+                if (tmp_[l_idx][cs] == kInvalid || p.tmp_round_[l_idx] != k) {
+                  p.touch_[l_idx] = touch_count_++;  // first in this round
+                }
+                p.tmp_round_[l_idx] = static_cast<std::uint8_t>(k);
               }
             }
             tmp_[l_idx][cs] = get_best(by_transport, tmp_[l_idx][cs]);
@@ -1700,17 +1721,28 @@ private:
 
   bool is_intermodal_dest() const { return !dist_to_end_.empty(); }
 
+  static constexpr auto const kNoKey =
+      std::numeric_limits<std::uint32_t>::max();
+
   // Predecessors: round_times_[k][to] is about to become min(itself, t) after
-  // the ride arrival at `from` (tmp_) plus a transfer or footpath.
+  // the ride arrival at `from` (tmp_) plus a transfer or footpath; on a tie
+  // the smaller key wins (see one_to_all_walk_pred).
   void record_walk(unsigned const k,
                    std::size_t const from,
                    std::size_t const to,
                    delta_t const t,
                    one_to_all_walk_pred::kind const kind) {
-    if (is_better(t, round_times_[k][to][0U])) {
-      state_.one_to_all_preds_.walk_[k][to] = {
-          location_idx_t{static_cast<location_idx_t::value_t>(from)},
-          state_.one_to_all_preds_.tmp_round_[from], kind};
+    auto& p = state_.one_to_all_preds_;
+    auto const key =
+        p.tmp_round_[from] == k
+            ? 2U * p.touch_[from] +
+                  (kind == one_to_all_walk_pred::kFootpath ? 1U : 0U)
+            : kNoKey;
+    auto& w = p.walk_[k][to];
+    if (is_better(t, round_times_[k][to][0U]) ||
+        (t == round_times_[k][to][0U] && key < w.key_)) {
+      w = {location_idx_t{static_cast<location_idx_t::value_t>(from)}, key,
+           p.tmp_round_[from], kind};
     }
   }
 
@@ -1754,6 +1786,8 @@ private:
   transfer_time_settings transfer_time_settings_;
   [[no_unique_address]] std::conditional_t<kPreds, bool, std::monostate>
       started_{};
+  [[no_unique_address]] std::
+      conditional_t<kPreds, std::uint32_t, std::monostate> touch_count_{};
 };
 
 }  // namespace nigiri::routing
