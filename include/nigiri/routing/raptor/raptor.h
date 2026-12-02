@@ -310,6 +310,7 @@ struct raptor {
     }
     if constexpr (kPrune) {
       utl::fill(state_.transfer_pruning_.board_best_, kInvalid);
+      utl::fill(state_.transfer_pruning_.lags_.blocks_, 0U);
     }
   }
 
@@ -968,7 +969,9 @@ private:
             auto const fp_target_time =
                 clamp(tmp_time + transfer_time + dir(stay.count()));
             if constexpr (kPrune) {  // a same-stop change may always board
-              relax_board(k, i, fp_target_time);
+              if (state_.transfer_pruning_.lags_.test(i)) {
+                relax_board(k, i, fp_target_time);
+              }
             }
             if constexpr (kPreds) {  // a tie with this round's time
               if (fp_target_time == round_times_[k][i][target_v]) {
@@ -1013,7 +1016,9 @@ private:
             }
             round_times_[k][i][target_v] = fp_target_time;
             best_[i][target_v] = fp_target_time;
-            if constexpr (!kPrune) {  // pruning: marked by relax_board
+            if constexpr (kPrune) {  // marked by relax_board
+              relax_board(k, i, fp_target_time);
+            } else {
               state_.station_mark_.set(i, true);
             }
 #ifdef NIGIRI_RAPTOR_PHASE_PROBE
@@ -1100,7 +1105,7 @@ private:
                                                      fp.duration().count()) +
                               stay.count()));
                 if constexpr (kPrune) {  // boards only over a kept footpath
-                  if (kept) {
+                  if (kept && state_.transfer_pruning_.lags_.test(target)) {
                     relax_board(k, target, fp_target_time);
                   }
                 }
@@ -1161,7 +1166,13 @@ private:
                   }
                   round_times_[k][target][target_v] = fp_target_time;
                   best_[target][target_v] = fp_target_time;
-                  if constexpr (!kPrune) {  // pruning: marked by relax_board
+                  if constexpr (kPrune) {  // marked by relax_board
+                    if (kept) {
+                      relax_board(k, target, fp_target_time);
+                    } else {
+                      state_.transfer_pruning_.lags_.set(target, true);
+                    }
+                  } else {
                     state_.station_mark_.set(target, true);
                   }
                   if (target_v == Vias && is_dest_[target]) {
@@ -1914,6 +1925,9 @@ private:
   // Transfer pruning: a ready-to-board time at l in round k from a start, a
   // same-stop change or a kept footpath. Marks l for the next round if it
   // improves the boarding label (the arrival label is handled as usual).
+  // Called where such a time improves the arrival label (it then improves the
+  // boarding label, which is never earlier) and, where the boarding label may
+  // lag the arrival label (lags_), also where it does not.
   void relax_board(unsigned const k, std::size_t const l, delta_t const t) {
     static_assert(kPrune);
     auto& p = state_.transfer_pruning_;

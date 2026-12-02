@@ -88,10 +88,16 @@ struct transfer_pruning_state {
   void resize(unsigned const n_locations) {
     board_times_.resize(kMaxTransfers + 2U, n_locations);
     board_best_.resize(n_locations);
+    lags_.resize(n_locations);
   }
 
   cista::raw::flat_matrix<delta_t> board_times_;
   std::vector<delta_t> board_best_;
+  // Stops where a footpath outside the kept set improved the arrival label in
+  // this search: only there can the boarding label be later than the arrival
+  // label (best_), so only there can a candidate improve the boarding label
+  // without improving the arrival label.
+  bitvec lags_;
 };
 
 struct raptor_state {
