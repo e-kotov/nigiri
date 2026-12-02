@@ -126,15 +126,18 @@ struct worker {
         lb_(tt.n_locations(), 0U),
         v1_(tt.n_locations(), kNoArrival),
         t2_(tt.n_locations(), kNoArrival),
+        r1_(tt.n_locations(), kNoArrival),
         latest_(tt.n_locations(), kNoDeparture),
         route_seen_(tt.n_routes(), false) {}
 
   // Earliest vehicle arrivals (raptor tmp_) with at most `rides` rides,
-  // ready to board at l at t.
+  // ready to board at l at t. With `ready`, also the earliest time the stock
+  // search writes as ready to board in rounds 0 and 1 (its round times).
   void ride_arrivals(location_idx_t const l,
                      unixtime_t const t,
                      unsigned const rides,
-                     std::vector<minutes_t>& out) {
+                     std::vector<minutes_t>& out,
+                     std::vector<minutes_t>* ready = nullptr) {
     auto const base = base_of(tt_, t);
     auto r = raptor<direction::kForward, false, 0U, search_mode::kOneToAll>{
         tt_,
@@ -167,12 +170,67 @@ struct worker {
       out[i] = d == kInvalidDelta<direction::kForward> ? kNoArrival
                                                         : offset + d;
     }
+    if (ready != nullptr) {
+      auto const rt = std::as_const(state_).get_round_times<0U>();
+      for (auto i = 0U; i != tt_.n_locations(); ++i) {
+        auto const d = std::min(rt[0U][i][0U], rt[1U][i][0U]);
+        (*ready)[i] = d == kInvalidDelta<direction::kForward> ? kNoArrival
+                                                             : offset + d;
+      }
+    }
   }
 
-  // V1, T2 and the targets (T2 < V1) of the start situation (b, t).
-  void start_situation(location_idx_t const b, unixtime_t const t) {
+  // The boarding label of the pruned search with kept set p after one round
+  // from l ready at t (rounds 0 and 1): the earliest time to be ready at each
+  // stop by the start, a same-stop change or a kept footpath.
+  void board_after_one_ride(location_idx_t const l,
+                            unixtime_t const t,
+                            transfer_pruning const& p,
+                            std::vector<minutes_t>& out) {
+    auto const base = base_of(tt_, t);
+    auto r = raptor<direction::kForward, false, 0U, search_mode::kOneToAll,
+                    false, true>{tt_,
+                                 nullptr,
+                                 pruned_state_,
+                                 is_dest_,
+                                 is_via_,
+                                 dist_to_dest_,
+                                 td_dist_to_dest_,
+                                 lb_,
+                                 via_stops_,
+                                 base,
+                                 s_.allowed_claszes_,
+                                 false,
+                                 false,
+                                 s_.prf_idx_ == kWheelchairProfile,
+                                 false,
+                                 s_.transfer_time_settings_,
+                                 s_.prf_idx_};
+    r.set_transfer_pruning(p);
+    r.next_start_time();
+    r.add_start(l, t);
+    auto worst = std::array<unixtime_t, kMaxTransfers + 2U>{};
+    worst.fill(t + kMaxTravelTime);
+    auto results = pareto_set<journey>{};
+    r.execute(t, 0U, worst, results);
+    auto const& board = pruned_state_.transfer_pruning_.board_times_;
+    auto const offset = static_cast<minutes_t>(to_idx(base)) * 1440;
+    for (auto i = 0U; i != tt_.n_locations(); ++i) {
+      auto const d = std::min(board[0U][i], board[1U][i]);
+      out[i] = d == kInvalidDelta<direction::kForward> ? kNoArrival
+                                                        : offset + d;
+    }
+  }
+
+  // V1, T2 and the targets (T2 < V1) of the start situation (b, t). With
+  // `ready`, also the stock search's ready times after one round.
+  void start_situation(location_idx_t const b,
+                       unixtime_t const t,
+                       std::vector<minutes_t>* ready = nullptr) {
+    b_ = b;
+    d_ = to_minutes(tt_, t);
     limit_ = to_minutes(tt_, t + kMaxTravelTime);
-    ride_arrivals(b, t, 1U, v1_);
+    ride_arrivals(b, t, 1U, v1_, ready);
     from_.clear();
     for (auto i = 0U; i != tt_.n_locations(); ++i) {
       if (v1_[i] != kNoArrival) {
@@ -277,7 +335,48 @@ struct worker {
     }
   }
 
-  // Counts every footpath whose candidate is needed in this start situation.
+  // r1_[y]: R1(y), the earliest instant at which the passenger is ready to
+  // board at y with at most one ride, as the stock search computes it in its
+  // first round: the start (b at D); a same-stop change (one-ride arrival plus
+  // the stop's transfer time, raptor update_transfers); any footpath of the
+  // profile from a stop with a one-ride arrival (update_footpaths).
+  void ready_after_one_ride() {
+    for (auto const y : r1_touched_) {
+      r1_[to_idx(y)] = kNoArrival;
+    }
+    r1_touched_.clear();
+    auto const offer = [&](location_idx_t const y, minutes_t const t) {
+      if (r1_[to_idx(y)] == kNoArrival) {
+        r1_touched_.push_back(y);
+      }
+      r1_[to_idx(y)] = std::min(r1_[to_idx(y)], t);
+    };
+    offer(b_, d_);
+    auto const& fps = tt_.locations_.footpaths_out_[s_.prf_idx_];
+    for (auto const x : from_) {
+      auto const transfer_time = tt_.locations_.transfer_time_[x];
+      if (transfer_time != kNoTransferAllowed) {
+        offer(x, v1_[to_idx(x)] +
+                     adjusted_transfer_time(
+                         s_.transfer_time_settings_,
+                         static_cast<int>(transfer_time.count())));
+      }
+      if (to_idx(x) >= fps.size()) {
+        continue;
+      }
+      for (auto const& fp : fps[x]) {
+        offer(fp.target(),
+              v1_[to_idx(x)] + adjusted_transfer_time(
+                                   s_.transfer_time_settings_,
+                                   static_cast<int>(fp.duration().count())));
+      }
+    }
+  }
+
+  // Calls fn(footpath index, x, y, arrival on foot at y, in time, at R1) for
+  // every footpath from a stop with a one-ride arrival. In time: the
+  // candidate reaches some target z at T2(z) (end-state rule). At R1: its walk
+  // reaches y at R1(y) (needs ready_after_one_ride()).
   template <typename Fn>
   void for_each_candidate(Fn&& fn) const {
     auto const& fps = tt_.locations_.footpaths_out_[s_.prf_idx_];
@@ -292,7 +391,8 @@ struct worker {
                                    static_cast<int>(fp.duration().count()));
         auto const idx = static_cast<std::size_t>(&fp - fps.data_.data());
         fn(idx, x, fp.target(), ready,
-           ready <= latest_[to_idx(fp.target())]);
+           ready <= latest_[to_idx(fp.target())],
+           ready <= r1_[to_idx(fp.target())]);
       }
     }
   }
@@ -300,7 +400,7 @@ struct worker {
   timetable const& tt_;
   transfer_pruning_settings const& s_;
 
-  raptor_state state_;
+  raptor_state state_, pruned_state_;
   bitvec is_dest_;
   std::array<bitvec, kMaxVias> is_via_{};
   std::vector<std::uint16_t> dist_to_dest_{};
@@ -308,9 +408,11 @@ struct worker {
   std::vector<std::uint16_t> lb_;
   std::vector<via_stop> via_stops_{};
 
+  location_idx_t b_{location_idx_t::invalid()};  // the start situation
+  minutes_t d_{0};
   minutes_t limit_{0};  // latest arrival the start situation's searches keep
-  std::vector<minutes_t> v1_, t2_, latest_;
-  std::vector<location_idx_t> from_, targets_, latest_touched_;
+  std::vector<minutes_t> v1_, t2_, r1_, latest_;
+  std::vector<location_idx_t> from_, targets_, latest_touched_, r1_touched_;
   std::vector<bool> route_seen_;
   std::vector<route_idx_t> routes_;
 };
@@ -363,7 +465,9 @@ transfer_pruning compute_transfer_pruning(timetable const& tt,
   auto const fifo = fifo_routes(tt);
 
   auto const n_threads = std::max(1U, s.n_threads_);
+  auto const intermediate = s.rule_ == transfer_pruning_rule::kIntermediate;
   auto needed = std::vector<std::vector<std::uint32_t>>(n_threads);
+  auto needed_es = std::vector<std::vector<std::uint32_t>>(n_threads);
   auto n_starts = std::vector<std::uint64_t>(n_threads, 0U);
   auto cpu = std::vector<double>(n_threads, 0.0);
   auto next = std::atomic<std::uint32_t>{0U};
@@ -371,7 +475,14 @@ transfer_pruning compute_transfer_pruning(timetable const& tt,
     auto const c0 = thread_cpu_seconds();
     auto w = worker{tt, s};
     auto& count = needed[id];
+    auto& count_es = needed_es[id];
     count.resize(n_fp, 0U);
+    count_es.resize(n_fp, 0U);
+    auto const add = [](std::uint32_t& c) {
+      if (c != std::numeric_limits<std::uint32_t>::max()) {
+        ++c;
+      }
+    };
     for (auto b = next.fetch_add(1U); b < tt.n_locations();
          b = next.fetch_add(1U)) {
       for (auto const t : departures(tt, s, location_idx_t{b})) {
@@ -381,10 +492,15 @@ transfer_pruning compute_transfer_pruning(timetable const& tt,
           continue;
         }
         w.latest_departures();
+        w.ready_after_one_ride();
         w.for_each_candidate([&](std::size_t const idx, location_idx_t,
-                                 location_idx_t, minutes_t, bool const need) {
-          if (need && count[idx] != std::numeric_limits<std::uint32_t>::max()) {
-            ++count[idx];
+                                 location_idx_t, minutes_t, bool const in_time,
+                                 bool const at_r1) {
+          if (in_time) {
+            add(count_es[idx]);
+            if (!intermediate || at_r1) {
+              add(count[idx]);
+            }
           }
         });
       }
@@ -396,16 +512,22 @@ transfer_pruning compute_transfer_pruning(timetable const& tt,
   p.prf_idx_ = s.prf_idx_;
   p.allowed_claszes_ = s.allowed_claszes_;
   p.transfer_time_settings_ = s.transfer_time_settings_;
+  p.rule_ = s.rule_;
   p.n_footpaths_ = n_fp;
   p.kept_.resize(static_cast<bitvec::size_type>(n_fp));
-  p.n_needed_.assign(n_fp, 0U);
-  for (auto const& c : needed) {
-    for (auto i = 0U; i != n_fp; ++i) {
-      auto const sum = static_cast<std::uint64_t>(p.n_needed_[i]) + c[i];
-      p.n_needed_[i] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-          sum, std::numeric_limits<std::uint32_t>::max()));
+  auto const sum_up = [&](std::vector<std::vector<std::uint32_t>> const& per,
+                          std::vector<std::uint32_t>& total) {
+    total.assign(n_fp, 0U);
+    for (auto const& c : per) {
+      for (auto i = 0U; i != n_fp; ++i) {
+        auto const sum = static_cast<std::uint64_t>(total[i]) + c[i];
+        total[i] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            sum, std::numeric_limits<std::uint32_t>::max()));
+      }
     }
-  }
+  };
+  sum_up(needed, p.n_needed_);
+  sum_up(needed_es, p.n_needed_end_state_);
 
   // Safety: footpaths at virtual stops (transfer rule sides) and at stops of
   // routes whose transports overtake each other are kept: the rule above is
@@ -427,6 +549,9 @@ transfer_pruning compute_transfer_pruning(timetable const& tt,
       auto const idx = static_cast<std::size_t>(&fp - fps.data_.data());
       auto const need = p.n_needed_[idx] != 0U;
       auto const safety = unsafe[to_idx(l)] || unsafe[to_idx(fp.target())];
+      if (p.n_needed_end_state_[idx] != 0U || safety) {
+        ++p.n_kept_end_state_;
+      }
       if (need || safety) {
         p.kept_.set(static_cast<bitvec::size_type>(idx), true);
         ++p.n_kept_;
@@ -457,7 +582,9 @@ transfer_pruning_check check_transfer_pruning(timetable const& tt,
       .prf_idx_ = p.prf_idx_,
       .allowed_claszes_ = p.allowed_claszes_,
       .transfer_time_settings_ = p.transfer_time_settings_,
-      .n_threads_ = n_threads};
+      .n_threads_ = n_threads,
+      .rule_ = p.rule_};
+  auto const intermediate = p.rule_ == transfer_pruning_rule::kIntermediate;
   verify_settings(tt, s);
   utl::verify(p.matches(tt, s.prf_idx_, s.allowed_claszes_,
                         s.transfer_time_settings_),
@@ -484,6 +611,8 @@ transfer_pruning_check check_transfer_pruning(timetable const& tt,
   run_threads(n, [&](unsigned const id) {
     auto w = worker{tt, s};
     auto onward = std::vector<minutes_t>(tt.n_locations(), kNoArrival);
+    auto ready = std::vector<minutes_t>(tt.n_locations(), kNoArrival);
+    auto board = std::vector<minutes_t>(tt.n_locations(), kNoArrival);
     auto& c = parts[id];
     for (auto i = next.fetch_add(1U); i < samples.size();
          i = next.fetch_add(1U)) {
@@ -493,21 +622,32 @@ transfer_pruning_check check_transfer_pruning(timetable const& tt,
           1);
       auto const t = departures(tt, s, location_idx_t{b})[g - n_deps[b]];
       ++c.n_start_situations_;
-      w.start_situation(location_idx_t{b}, t);
+      // ready: R1 as the stock search writes it after one round; board: the
+      // pruned search's boarding label after one round with the kept set.
+      w.start_situation(location_idx_t{b}, t, &ready);
       w.latest_departures();
+      w.ready_after_one_ride();
+      for (auto i2 = 0U; i2 != tt.n_locations(); ++i2) {
+        if (w.r1_[i2] != kNoArrival || ready[i2] != kNoArrival) {
+          ++c.n_ready_compared_;
+          c.n_ready_disagrees_ += w.r1_[i2] != ready[i2] ? 1U : 0U;
+        }
+      }
+      w.board_after_one_ride(location_idx_t{b}, t, p, board);
       // Separate one-ride searches, one per (y, ready) pair.
       auto cache = std::unordered_map<std::uint64_t, bool>{};
       w.for_each_candidate([&](std::size_t const idx, location_idx_t,
-                               location_idx_t const y, minutes_t const ready,
-                               bool const rule) {
+                               location_idx_t const y, minutes_t const walk,
+                               bool const in_time_rule, bool const at_r1_rule) {
         ++c.n_footpaths_checked_;
+        auto const rule = in_time_rule && (!intermediate || at_r1_rule);
         auto const key = (static_cast<std::uint64_t>(to_idx(y)) << 32U) |
-                         static_cast<std::uint32_t>(ready);
+                         static_cast<std::uint32_t>(walk);
         auto it = cache.find(key);
         if (it == end(cache)) {
           auto need = false;
           if (!w.targets_.empty()) {
-            w.ride_arrivals(y, to_unixtime(tt, ready), 1U, onward);
+            w.ride_arrivals(y, to_unixtime(tt, walk), 1U, onward);
             for (auto i2 = 0U; i2 != tt.n_locations(); ++i2) {
               if (onward[i2] < w.t2_[i2] && onward[i2] <= w.limit_) {
                 ++c.n_below_two_ride_optimum_;
@@ -519,10 +659,21 @@ transfer_pruning_check check_transfer_pruning(timetable const& tt,
           }
           it = cache.emplace(key, need).first;
         }
-        auto const need = it->second;
+        auto const in_time = it->second;
+        auto const need =
+            in_time && (!intermediate || walk <= ready[to_idx(y)]);
+        auto const kept = p.is_kept(idx);
+        c.n_in_time_ += in_time ? 1U : 0U;
         c.n_needed_ += need ? 1U : 0U;
-        c.n_needed_not_kept_ += (need && !p.is_kept(idx)) ? 1U : 0U;
+        c.n_needed_not_kept_ += (need && !kept) ? 1U : 0U;
         c.n_threshold_disagrees_ += (need != rule) ? 1U : 0U;
+        c.n_in_time_board_later_ +=
+            (in_time && board[to_idx(y)] > walk) ? 1U : 0U;
+        if (in_time && !kept) {
+          ++c.n_dropped_in_time_;
+          c.n_dropped_without_earlier_way_ +=
+              board[to_idx(y)] < walk ? 0U : 1U;
+        }
       });
     }
   });
@@ -534,6 +685,12 @@ transfer_pruning_check check_transfer_pruning(timetable const& tt,
     total.n_needed_not_kept_ += c.n_needed_not_kept_;
     total.n_threshold_disagrees_ += c.n_threshold_disagrees_;
     total.n_below_two_ride_optimum_ += c.n_below_two_ride_optimum_;
+    total.n_in_time_ += c.n_in_time_;
+    total.n_ready_compared_ += c.n_ready_compared_;
+    total.n_ready_disagrees_ += c.n_ready_disagrees_;
+    total.n_in_time_board_later_ += c.n_in_time_board_later_;
+    total.n_dropped_in_time_ += c.n_dropped_in_time_;
+    total.n_dropped_without_earlier_way_ += c.n_dropped_without_earlier_way_;
   }
   return total;
 }

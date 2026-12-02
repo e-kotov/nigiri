@@ -257,13 +257,19 @@ TEST(transfer_pruning, independent_check_agrees) {
   EXPECT_EQ(0U, c.n_needed_not_kept_);
   EXPECT_EQ(0U, c.n_threshold_disagrees_);
   EXPECT_EQ(0U, c.n_below_two_ride_optimum_);
+  EXPECT_LT(0U, c.n_ready_compared_);
+  EXPECT_EQ(0U, c.n_ready_disagrees_);
+  EXPECT_EQ(0U, c.n_in_time_board_later_);
+  EXPECT_EQ(0U, c.n_dropped_without_earlier_way_);
 
   // The check fails a kept set without X ~ Y.
   auto broken = p;
   broken.kept_.set(static_cast<bitvec::size_type>(fp_index(tt, "X", "Y")),
                    false);
-  EXPECT_LT(0U, check_transfer_pruning(tt, broken, 200U, 7U, 2U)
-                    .n_needed_not_kept_);
+  auto const cb = check_transfer_pruning(tt, broken, 200U, 7U, 2U);
+  EXPECT_LT(0U, cb.n_needed_not_kept_);
+  EXPECT_LT(0U, cb.n_dropped_without_earlier_way_);
+  EXPECT_LT(0U, cb.n_in_time_board_later_);
 }
 
 // The boarding label is separate from the arrival label. X1 is relaxed before
@@ -305,28 +311,229 @@ TEST(transfer_pruning, boarding_label_is_separate) {
             pruned(tt, q, p).one_to_all_arrivals_.entries_);
 }
 
-// Ties keep: Y is reached at 10:07 (X1 ~ Y) and 10:09 (X2 ~ Y); both catch
-// T2 at 10:10, so both candidates reach G at its earliest arrival. X2 is
-// reached only from A, so only the start situation at A can need X2 ~ Y.
+// Two walks reach Y: 10:07 (X1 ~ Y) and 10:09 (X2 ~ Y); both catch T2 at
+// 10:10, so both candidates reach G at its earliest arrival. X2 is reached
+// only from A, so only the start situation at A can need X2 ~ Y. The
+// end-state rule keeps both (a tie at G). The intermediate rule drops X2 ~ Y:
+// the passenger is ready at Y at 10:07 over X1 ~ Y, strictly earlier, with
+// the same number of rides. X1 ~ Y is the only way to be ready at Y at 10:07,
+// so it stays.
 //
 //   TA (RA): A 10:00 -> X1 10:05
 //   TB (RB): A 10:00 -> X2 10:06
 //   T2 (R2): Y 10:10 -> G 10:30
-TEST(transfer_pruning, a_later_walk_that_catches_the_same_trip_is_kept) {
+std::string two_walks_feed(std::string_view const x2_arrival) {
+  return feed({{"A", 50.0, 6.0},
+               {"X1", 50.1, 6.0},
+               {"X2", 50.2, 6.0},
+               {"Y", 50.3, 6.0},
+               {"G", 50.4, 6.0}},
+              {{"TA", "RA", {{"A", "10:00"}, {"X1", "10:05"}}},
+               {"TB", "RB", {{"A", "10:00"}, {"X2", x2_arrival}}},
+               {"T2", "R2", {{"Y", "10:10"}, {"G", "10:30"}}}},
+              "");
+}
+
+TEST(transfer_pruning, a_later_walk_than_another_footpath_is_dropped) {
+  auto const tt = load_feeds_with_walks({two_walks_feed("10:06")},
+                                        {{"X1", "Y", 2}, {"X2", "Y", 3}});
+  auto const end_state = compute_transfer_pruning(
+      tt, {.rule_ = transfer_pruning_rule::kEndState});
+  EXPECT_EQ((std::vector<std::string>{"X1>Y", "X2>Y"}),
+            kept_names(tt, end_state));
+  EXPECT_EQ(1U, end_state.n_needed_[fp_index(tt, "X2", "Y")]);
+
+  auto const p = compute_transfer_pruning(tt, {});
+  EXPECT_EQ(transfer_pruning_rule::kIntermediate, p.rule_);
+  EXPECT_EQ((std::vector<std::string>{"X1>Y"}), kept_names(tt, p));
+  EXPECT_EQ(0U, p.n_needed_[fp_index(tt, "X2", "Y")]);
+  EXPECT_EQ(1U, p.n_needed_end_state_[fp_index(tt, "X2", "Y")]);
+  EXPECT_EQ(1U, p.n_needed_[fp_index(tt, "X1", "Y")]);
+  EXPECT_EQ(2U, p.n_kept_end_state_);
+
+  auto const q = make_query(tt, {{"A", 0}}, at("10:00"));
+  auto const stock = one_to_all<direction::kForward>(tt, nullptr, q);
+  ASSERT_EQ(arrival(tt, q, stock, "G"), at("10:30"));
+  EXPECT_EQ(stock.one_to_all_arrivals_.entries_,
+            pruned(tt, q, p).one_to_all_arrivals_.entries_);
+  EXPECT_EQ(stock.one_to_all_arrivals_.entries_,
+            pruned(tt, q, end_state).one_to_all_arrivals_.entries_);
+}
+
+// A tie at Y keeps both: X2 ~ Y also reaches Y at 10:07.
+TEST(transfer_pruning, a_walk_that_ties_at_the_intermediate_state_is_kept) {
+  auto const tt = load_feeds_with_walks({two_walks_feed("10:05")},
+                                        {{"X1", "Y", 2}, {"X2", "Y", 2}});
+  auto const p = compute_transfer_pruning(tt, {});
+  EXPECT_EQ((std::vector<std::string>{"X1>Y", "X2>Y"}), kept_names(tt, p));
+}
+
+// A same-stop change makes the passenger ready at Y at 10:08 (T1 arrives
+// 10:06, transfer time 2 min). The walk X ~ Y reaches Y at 10:10 (5 min) and
+// is dropped; at 10:08 (3 min) it ties and is kept.
+//
+//   T1 (R1): A 10:00 -> X 10:05 -> Y 10:06
+//   T2 (R2): Y 10:12 -> G 10:30
+std::string same_stop_feed() {
+  return feed({{"A", 50.0, 6.0},
+               {"X", 50.1, 6.0},
+               {"Y", 50.2, 6.0},
+               {"G", 50.3, 6.0}},
+              {{"T1", "R1", {{"A", "10:00"}, {"X", "10:05"}, {"Y", "10:06"}}},
+               {"T2", "R2", {{"Y", "10:12"}, {"G", "10:30"}}}},
+              "");
+}
+
+TEST(transfer_pruning, a_later_walk_than_a_same_stop_change_is_dropped) {
+  auto const tt = load_feeds_with_walks({same_stop_feed()}, {{"X", "Y", 5}});
+  EXPECT_EQ((std::vector<std::string>{"X>Y"}),
+            kept_names(tt, compute_transfer_pruning(
+                               tt, {.rule_ = transfer_pruning_rule::kEndState})));
+  auto const p = compute_transfer_pruning(tt, {});
+  EXPECT_EQ((std::vector<std::string>{}), kept_names(tt, p));
+  EXPECT_EQ(1U, p.n_needed_end_state_[fp_index(tt, "X", "Y")]);
+
+  auto const q = make_query(tt, {{"A", 0}}, at("10:00"));
+  auto const stock = one_to_all<direction::kForward>(tt, nullptr, q);
+  ASSERT_EQ(arrival(tt, q, stock, "G"), at("10:30"));
+  EXPECT_EQ(stock.one_to_all_arrivals_.entries_,
+            pruned(tt, q, p).one_to_all_arrivals_.entries_);
+
+  // The check sees the dropped walk and the earlier same-stop change.
+  auto const c = check_transfer_pruning(tt, p, 50U, 3U, 2U);
+  EXPECT_LT(0U, c.n_dropped_in_time_);
+  EXPECT_EQ(0U, c.n_dropped_without_earlier_way_);
+  EXPECT_EQ(0U, c.n_needed_not_kept_);
+  EXPECT_EQ(0U, c.n_ready_disagrees_);
+
+  auto const tie = load_feeds_with_walks({same_stop_feed()}, {{"X", "Y", 3}});
+  EXPECT_EQ((std::vector<std::string>{"X>Y"}),
+            kept_names(tie, compute_transfer_pruning(tie, {})));
+}
+
+// A walk back to the stop b of the start situation (B at 10:00) arrives
+// after D = 10:00, so the start is a strictly earlier way to be ready there.
+// Both rules drop it: a trip from b at or after D that reaches z gives a
+// one-ride arrival at z, so no trip from b at or after D reaches a stop where
+// the second ride helps, and the walk is never in time either.
+//
+//   T1 (R1): B 10:00 -> X 10:05
+//   T2 (R2): B 10:20 -> G 10:40
+TEST(transfer_pruning, a_walk_back_to_the_start_is_dropped) {
+  auto const tt = load_feeds_with_walks(
+      {feed({{"B", 50.0, 6.0}, {"X", 50.1, 6.0}, {"G", 50.2, 6.0}},
+            {{"T1", "R1", {{"B", "10:00"}, {"X", "10:05"}}},
+             {"T2", "R2", {{"B", "10:20"}, {"G", "10:40"}}}},
+            "")},
+      {{"X", "B", 3}});
+  for (auto const rule : {transfer_pruning_rule::kEndState,
+                          transfer_pruning_rule::kIntermediate}) {
+    auto const p = compute_transfer_pruning(tt, {.rule_ = rule});
+    EXPECT_EQ((std::vector<std::string>{}), kept_names(tt, p));
+    auto const q = make_query(tt, {{"B", 0}}, at("10:00"));
+    EXPECT_EQ(one_to_all<direction::kForward>(tt, nullptr, q)
+                  .one_to_all_arrivals_.entries_,
+              pruned(tt, q, p).one_to_all_arrivals_.entries_);
+  }
+}
+
+// The independent check fails a kept set that keeps the later walk instead
+// of the earlier one, though both catch the same trip.
+TEST(transfer_pruning, independent_check_fails_a_wrong_intermediate_set) {
+  auto const tt = load_feeds_with_walks({two_walks_feed("10:06")},
+                                        {{"X1", "Y", 2}, {"X2", "Y", 3}});
+  auto const p = compute_transfer_pruning(tt, {});
+  auto const c = check_transfer_pruning(tt, p, 50U, 5U, 2U);
+  EXPECT_LT(0U, c.n_dropped_in_time_);  // X2 ~ Y, not vacuous
+  EXPECT_EQ(0U, c.n_dropped_without_earlier_way_);
+  EXPECT_EQ(0U, c.n_needed_not_kept_);
+  EXPECT_EQ(0U, c.n_threshold_disagrees_);
+  EXPECT_EQ(0U, c.n_ready_disagrees_);
+  EXPECT_EQ(0U, c.n_in_time_board_later_);
+
+  auto const wrong = kept_set(tt, {fp_index(tt, "X2", "Y")});
+  auto const cw = check_transfer_pruning(tt, wrong, 50U, 5U, 2U);
+  EXPECT_LT(0U, cw.n_dropped_without_earlier_way_);
+  EXPECT_LT(0U, cw.n_needed_not_kept_);
+
+  // The end-state set drops nothing that is in time.
+  auto const end_state = compute_transfer_pruning(
+      tt, {.rule_ = transfer_pruning_rule::kEndState});
+  auto const ce = check_transfer_pruning(tt, end_state, 50U, 5U, 2U);
+  EXPECT_EQ(0U, ce.n_dropped_in_time_);
+  EXPECT_EQ(0U, ce.n_needed_not_kept_);
+  EXPECT_EQ(0U, ce.n_threshold_disagrees_);
+}
+
+// Three rides with two walks between them, each with a later alternative
+// that catches the same trip. The intermediate rule keeps only the earlier
+// walks; the pruned search still gives the stock search's arrivals, and
+// without X1 ~ Y it loses G.
+//
+//   TA  (RA):  A 10:00 -> X1 10:05        X1 ~ Y 2 min: Y 10:07
+//   TB  (RB):  A 10:00 -> X2 10:06        X2 ~ Y 3 min: Y 10:09
+//   T2a (R2a): Y 10:12 -> P1 10:20        P1 ~ Q 3 min: Q 10:23
+//   T2b (R2b): Y 10:12 -> P2 10:21        P2 ~ Q 4 min: Q 10:25
+//   T3  (R3):  Q 10:27 -> G 10:45
+TEST(transfer_pruning, three_rides_with_the_intermediate_rule) {
   auto const tt = load_feeds_with_walks(
       {feed({{"A", 50.0, 6.0},
              {"X1", 50.1, 6.0},
              {"X2", 50.2, 6.0},
              {"Y", 50.3, 6.0},
-             {"G", 50.4, 6.0}},
+             {"P1", 50.4, 6.0},
+             {"P2", 50.5, 6.0},
+             {"Q", 50.6, 6.0},
+             {"G", 50.7, 6.0}},
             {{"TA", "RA", {{"A", "10:00"}, {"X1", "10:05"}}},
              {"TB", "RB", {{"A", "10:00"}, {"X2", "10:06"}}},
-             {"T2", "R2", {{"Y", "10:10"}, {"G", "10:30"}}}},
+             {"T2a", "R2a", {{"Y", "10:12"}, {"P1", "10:20"}}},
+             {"T2b", "R2b", {{"Y", "10:12"}, {"P2", "10:21"}}},
+             {"T3", "R3", {{"Q", "10:27"}, {"G", "10:45"}}}},
             "")},
-      {{"X1", "Y", 2}, {"X2", "Y", 3}});
-  auto const p = compute_transfer_pruning(tt, {});
-  EXPECT_EQ((std::vector<std::string>{"X1>Y", "X2>Y"}), kept_names(tt, p));
-  EXPECT_EQ(1U, p.n_needed_[fp_index(tt, "X2", "Y")]);
+      {{"X1", "Y", 2}, {"X2", "Y", 3}, {"P1", "Q", 3}, {"P2", "Q", 4}});
+  auto const p = compute_transfer_pruning(tt, {.n_threads_ = 2U});
+  EXPECT_EQ((std::vector<std::string>{"P1>Q", "X1>Y"}), kept_names(tt, p));
+  auto const end_state = compute_transfer_pruning(
+      tt, {.n_threads_ = 2U, .rule_ = transfer_pruning_rule::kEndState});
+  EXPECT_EQ((std::vector<std::string>{"P1>Q", "P2>Q", "X1>Y", "X2>Y"}),
+            kept_names(tt, end_state));
+  EXPECT_EQ(4U, p.n_kept_end_state_);
+
+  auto n = 0U;
+  for (auto const start : {at("09:55"), at("10:00"), at("10:01")}) {
+    for (auto const max_tr :
+         {std::uint8_t{0U}, std::uint8_t{1U}, std::uint8_t{2U}, kMaxTransfers}) {
+      for (auto const& starts :
+           std::vector<std::vector<std::pair<std::string_view, int>>>{
+               {{"A", 0}}, {{"A", 0}, {"Y", 15}}, {{"Y", 10}}}) {
+        auto const q = make_query(tt, starts, start, max_tr);
+        auto const stock = one_to_all<direction::kForward>(tt, nullptr, q);
+        EXPECT_EQ(stock.one_to_all_arrivals_.entries_,
+                  pruned(tt, q, p).one_to_all_arrivals_.entries_);
+        ++n;
+      }
+    }
+  }
+  EXPECT_EQ(3U * 4U * 3U, n);
+
+  auto const q = make_query(tt, {{"A", 0}}, at("10:00"));
+  auto const s = pruned(tt, q, p);
+  EXPECT_EQ(arrival(tt, q, s, "G"), at("10:45"));
+  EXPECT_EQ(s.one_to_all_arrivals_[3U][to_idx(lidx(tt, "G"))],
+            one_to_all<direction::kForward>(tt, nullptr, q)
+                .one_to_all_arrivals_[3U][to_idx(lidx(tt, "G"))]);
+  EXPECT_NE(s.one_to_all_arrivals_[3U][to_idx(lidx(tt, "G"))], kInvalid);
+  auto const without = kept_set(tt, {fp_index(tt, "P1", "Q")});
+  EXPECT_EQ(arrival(tt, q, pruned(tt, q, without), "G"), std::nullopt);
+
+  auto const c = check_transfer_pruning(tt, p, 100U, 13U, 2U);
+  EXPECT_LT(0U, c.n_dropped_in_time_);
+  EXPECT_EQ(0U, c.n_dropped_without_earlier_way_);
+  EXPECT_EQ(0U, c.n_needed_not_kept_);
+  EXPECT_EQ(0U, c.n_threshold_disagrees_);
+  EXPECT_EQ(0U, c.n_ready_disagrees_);
+  EXPECT_EQ(0U, c.n_in_time_board_later_);
 }
 
 TEST(transfer_pruning, other_settings_are_refused) {
@@ -393,31 +600,39 @@ TEST(transfer_pruning, same_arrivals_as_stock) {
        {"F", "N", 15},
        {"N", "A", 9}},
       2);
-  auto const p = compute_transfer_pruning(tt, {.n_threads_ = 3U});
-  EXPECT_LT(p.n_kept_, p.n_footpaths_);
-  auto n = 0U;
-  for (auto const start :
-       {at("09:50"), at("10:00"), at("10:05"), at("10:30"), at("10:31"),
-        at("23:45"), at("10:00") + date::days{1}}) {
-    for (auto const max_tr :
-         {std::uint8_t{0U}, std::uint8_t{1U}, std::uint8_t{2U}, kMaxTransfers}) {
-      for (auto const& starts :
-           std::vector<std::vector<std::pair<std::string_view, int>>>{
-               {{"A", 0}},
-               {{"A", 0}, {"L1", 20}},
-               {{"X", 3}, {"W", 1}},
-               {{"F", 0}}}) {
-        auto const q = make_query(tt, starts, start, max_tr);
-        auto const stock = one_to_all<direction::kForward>(tt, nullptr, q);
-        EXPECT_EQ(stock.one_to_all_arrivals_.entries_,
-                  pruned(tt, q, p).one_to_all_arrivals_.entries_);
-        ++n;
+  for (auto const rule : {transfer_pruning_rule::kEndState,
+                          transfer_pruning_rule::kIntermediate}) {
+    auto const p =
+      compute_transfer_pruning(tt, {.n_threads_ = 3U, .rule_ = rule});
+    EXPECT_LT(p.n_kept_, p.n_footpaths_);
+    EXPECT_LE(p.n_kept_, p.n_kept_end_state_);
+    auto n = 0U;
+    for (auto const start :
+         {at("09:50"), at("10:00"), at("10:05"), at("10:30"), at("10:31"),
+          at("23:45"), at("10:00") + date::days{1}}) {
+      for (auto const max_tr :
+           {std::uint8_t{0U}, std::uint8_t{1U}, std::uint8_t{2U}, kMaxTransfers}) {
+        for (auto const& starts :
+             std::vector<std::vector<std::pair<std::string_view, int>>>{
+                 {{"A", 0}},
+                 {{"A", 0}, {"L1", 20}},
+                 {{"X", 3}, {"W", 1}},
+                 {{"F", 0}}}) {
+          auto const q = make_query(tt, starts, start, max_tr);
+          auto const stock = one_to_all<direction::kForward>(tt, nullptr, q);
+          EXPECT_EQ(stock.one_to_all_arrivals_.entries_,
+                    pruned(tt, q, p).one_to_all_arrivals_.entries_);
+          ++n;
+        }
       }
     }
+    EXPECT_EQ(7U * 4U * 4U, n);
+    auto const c = check_transfer_pruning(tt, p, 300U, 11U, 3U);
+    EXPECT_EQ(0U, c.n_needed_not_kept_);
+    EXPECT_EQ(0U, c.n_threshold_disagrees_);
+    EXPECT_EQ(0U, c.n_below_two_ride_optimum_);
+    EXPECT_EQ(0U, c.n_ready_disagrees_);
+    EXPECT_EQ(0U, c.n_in_time_board_later_);
+    EXPECT_EQ(0U, c.n_dropped_without_earlier_way_);
   }
-  EXPECT_EQ(7U * 4U * 4U, n);
-  auto const c = check_transfer_pruning(tt, p, 300U, 11U, 3U);
-  EXPECT_EQ(0U, c.n_needed_not_kept_);
-  EXPECT_EQ(0U, c.n_threshold_disagrees_);
-  EXPECT_EQ(0U, c.n_below_two_ride_optimum_);
 }
