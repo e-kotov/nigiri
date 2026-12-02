@@ -40,6 +40,12 @@ enum class search_mode { kOneToOne, kOneToAll };
 // thread, the time of the phases of every search and the route scans that
 // only stops marked by a footpath caused. The macro must be set for every
 // translation unit of the build.
+//
+// It also counts the boardings at which update_route replaces the ride it
+// holds although no earlier time at that stop is known (current_best unset:
+// only possible in round 1 at a start stop where the held ride may not
+// alight), and those at which the replacement departs strictly later than
+// the held ride.
 struct raptor_phase_probe {
   std::uint64_t searches_{0U};
   std::uint64_t execute_ns_{0U};
@@ -51,6 +57,8 @@ struct raptor_phase_probe {
   std::uint64_t n_route_scans_footpath_only_{0U};
   std::uint64_t n_marks_footpath_only_{0U};
   std::uint64_t n_marks_{0U};
+  std::uint64_t n_replace_unset_best_{0U};
+  std::uint64_t n_replace_by_later_{0U};
   bitvec by_other_;  // marked by a start or a same-stop change
   bitvec route_other_;  // marked by a stop of by_other_
 };
@@ -1749,6 +1757,19 @@ private:
                    get_time(new_times, stop_idx,
                             kFwd ? event_type::kDep : event_type::kArr),
                    et_time_at_stop))) {
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+            if (fresh.is_valid()) {
+              raptor_probe.n_replace_unset_best_ +=
+                  current_best[v] == kInvalid ? 1U : 0U;
+              raptor_probe.n_replace_by_later_ +=
+                  is_better(et_time_at_stop,
+                            get_time(new_times, stop_idx,
+                                     kFwd ? event_type::kDep
+                                          : event_type::kArr))
+                      ? 1U
+                      : 0U;
+            }
+#endif
             fresh = new_et;
             et_times_cache[v][0] = new_times;
             if constexpr (kPreds) {
