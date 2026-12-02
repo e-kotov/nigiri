@@ -2,6 +2,9 @@
 
 #include <cassert>
 #include <cstdlib>
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+#include <chrono>
+#endif
 #include <limits>
 #include <span>
 #include <type_traits>
@@ -31,6 +34,35 @@
 namespace nigiri::routing {
 
 enum class search_mode { kOneToOne, kOneToAll };
+
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+// Measurement build only (the macro is never set in a normal build): per
+// thread, the time of the phases of every search and the route scans that
+// only stops marked by a footpath caused. The macro must be set for every
+// translation unit of the build.
+struct raptor_phase_probe {
+  std::uint64_t searches_{0U};
+  std::uint64_t execute_ns_{0U};
+  std::uint64_t routes_ns_{0U};
+  std::uint64_t transfers_ns_{0U};
+  std::uint64_t footpaths_ns_{0U};
+  std::uint64_t arrivals_ns_{0U};
+  std::uint64_t n_route_scans_{0U};
+  std::uint64_t n_route_scans_footpath_only_{0U};
+  std::uint64_t n_marks_footpath_only_{0U};
+  std::uint64_t n_marks_{0U};
+  bitvec by_other_;  // marked by a start or a same-stop change
+  bitvec route_other_;  // marked by a stop of by_other_
+};
+inline thread_local raptor_phase_probe raptor_probe{};
+using probe_clock = std::chrono::steady_clock;
+inline std::uint64_t probe_ns(probe_clock::time_point const from) {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(probe_clock::now() -
+                                                           from)
+          .count());
+}
+#endif
 
 // WithPredecessors: record the predecessors of a forward one-to-all search
 // without real-time data and vias in state.one_to_all_preds_ (see
@@ -155,6 +187,12 @@ struct raptor {
     if constexpr (kPrune) {
       state_.transfer_pruning_.resize(n_locations_);
     }
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+    raptor_probe.by_other_.resize(n_locations_);
+    raptor_probe.route_other_.resize(n_routes_);
+    utl::fill(raptor_probe.by_other_.blocks_, 0U);
+    utl::fill(raptor_probe.route_other_.blocks_, 0U);
+#endif
     reset_arrivals();
 
     if (is_intermodal_dest()) {
@@ -291,6 +329,9 @@ struct raptor {
       board = get_best(to_delta(t), board);
     }
     state_.station_mark_.set(to_idx(l), true);
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+    raptor_probe.by_other_.set(to_idx(l), true);
+#endif
   }
 
   void execute(
@@ -315,6 +356,14 @@ struct raptor {
     }
 
     trace_print_init_state();
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+    ++raptor_probe.searches_;
+    auto const probe_start = probe_clock::now();
+    struct probe_end {
+      ~probe_end() { raptor_probe.execute_ns_ += probe_ns(t_); }
+      probe_clock::time_point t_;
+    } const probe_execute{probe_start};
+#endif
 
     if constexpr (SearchMode == search_mode::kOneToAll) {
       update_one_to_all_arrivals(0U);
@@ -334,8 +383,21 @@ struct raptor {
       });
 
       auto any_marked = false;
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+      auto const probe_routes = probe_clock::now();
+#endif
       state_.station_mark_.for_each_set_bit([&](std::uint64_t const i) {
         auto const l = location_idx_t{i};
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+        ++raptor_probe.n_marks_;
+        auto const other = raptor_probe.by_other_.test(i);
+        raptor_probe.n_marks_footpath_only_ += other ? 0U : 1U;
+        if (other) {
+          for (auto const& r : static_routes(tt_, Rt ? rtt_ : nullptr, l)) {
+            raptor_probe.route_other_.set(to_idx(r), true);
+          }
+        }
+#endif
         if constexpr (Rt) {
           for (auto const& rt_t : rtt_->location_rt_transports_[l]) {
             if (!rtt_->rt_transport_is_cancelled_[to_idx(rt_t)]) {
@@ -477,6 +539,11 @@ struct raptor {
         }();
       }
 
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+      raptor_probe.routes_ns_ += probe_ns(probe_routes);
+      utl::fill(raptor_probe.by_other_.blocks_, 0U);
+      utl::fill(raptor_probe.route_other_.blocks_, 0U);
+#endif
       if (!any_marked) {
         trace_print_state_after_round();
         break;
@@ -488,13 +555,27 @@ struct raptor {
       std::swap(state_.prev_station_mark_, state_.station_mark_);
       utl::fill(state_.station_mark_.blocks_, 0U);
 
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+      auto const probe_transfers = probe_clock::now();
+#endif
       update_transfers(k);
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+      raptor_probe.transfers_ns_ += probe_ns(probe_transfers);
+      auto const probe_footpaths = probe_clock::now();
+#endif
       update_intermodal_footpaths(k);
       update_footpaths(k);
       update_td_offsets(k);
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+      raptor_probe.footpaths_ns_ += probe_ns(probe_footpaths);
+      auto const probe_arrivals = probe_clock::now();
+#endif
       if constexpr (SearchMode == search_mode::kOneToAll) {
         update_one_to_all_arrivals(k);
       }
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+      raptor_probe.arrivals_ns_ += probe_ns(probe_arrivals);
+#endif
 
       trace_print_state_after_round();
     }
@@ -666,6 +747,11 @@ private:
       }
 
       ++stats_.n_routes_visited_;
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+      ++raptor_probe.n_route_scans_;
+      raptor_probe.n_route_scans_footpath_only_ +=
+          raptor_probe.route_other_.test(r_idx) ? 0U : 1U;
+#endif
       trace("┊ ├k={} updating route {}\n", k, r);
 
       any_marked |= [&]() {
@@ -930,6 +1016,9 @@ private:
             if constexpr (!kPrune) {  // pruning: marked by relax_board
               state_.station_mark_.set(i, true);
             }
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+            raptor_probe.by_other_.set(i, true);
+#endif
             if (is_dest) {
               update_time_at_dest(k, fp_target_time);
             }
