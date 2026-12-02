@@ -23,9 +23,9 @@ day_idx_t make_base(timetable const& tt, unixtime_t start_time) {
                        .count()};
 }
 
-template <direction SearchDir, bool Rt, bool Preds>
+template <direction SearchDir, bool Rt, bool Preds, bool Prune>
 void run_raptor(
-    raptor<SearchDir, Rt, kVias, search_mode::kOneToAll, Preds>&& algo,
+    raptor<SearchDir, Rt, kVias, search_mode::kOneToAll, Preds, Prune>&& algo,
     timetable const& tt,
     rt_timetable const* rtt,
     unixtime_t const& start_time,
@@ -72,11 +72,12 @@ void finish_one_to_all(delta_t const worst_at_dest, raptor_state& state) {
   }
 }
 
-template <direction SearchDir, bool Rt, bool Preds = false>
+template <direction SearchDir, bool Rt, bool Preds = false, bool Prune = false>
 void one_to_all(timetable const& tt,
                 rt_timetable const* rtt,
                 query const& q,
-                raptor_state& state) {
+                raptor_state& state,
+                transfer_pruning const* pruning = nullptr) {
   utl::verify(std::holds_alternative<unixtime_t>(q.start_time_),
               "Start-time must be a time point (unixtime_t)");
   utl::verify(q.via_stops_.empty(),
@@ -91,7 +92,7 @@ void one_to_all(timetable const& tt,
   auto const base = make_base(tt, start_time);
   auto const is_wheelchair = q.prf_idx_ == kWheelchairProfile;
 
-  auto r = raptor<SearchDir, Rt, kVias, search_mode::kOneToAll, Preds>{
+  auto r = raptor<SearchDir, Rt, kVias, search_mode::kOneToAll, Preds, Prune>{
       tt,
       rtt,
       state,
@@ -109,6 +110,9 @@ void one_to_all(timetable const& tt,
       q.no_compulsory_reservation_,
       q.transfer_time_settings_,
       q.prf_idx_};
+  if constexpr (Prune) {
+    r.set_transfer_pruning(*pruning);
+  }
 
   auto const worst_time_at_dest =
       start_time +
@@ -135,6 +139,14 @@ void one_to_all_with_predecessors(timetable const& tt,
                                   query const& q,
                                   raptor_state& state) {
   one_to_all<direction::kForward, false, true>(tt, nullptr, q, state);
+}
+
+void one_to_all_with_transfer_pruning(timetable const& tt,
+                                      query const& q,
+                                      transfer_pruning const& pruning,
+                                      raptor_state& state) {
+  one_to_all<direction::kForward, false, false, true>(tt, nullptr, q, state,
+                                                      &pruning);
 }
 
 raptor_state one_to_all_with_predecessors(timetable const& tt, query const& q) {

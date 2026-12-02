@@ -20,6 +20,7 @@
 #include "nigiri/routing/raptor/raptor_stats.h"
 #include "nigiri/routing/raptor/reconstruct.h"
 #include "nigiri/routing/search_location.h"
+#include "nigiri/routing/transfer_pruning.h"
 #include "nigiri/routing/transfer_time_settings.h"
 #include "nigiri/routing/transfers.h"
 #include "nigiri/rt/rt_timetable.h"
@@ -34,11 +35,18 @@ enum class search_mode { kOneToOne, kOneToAll };
 // WithPredecessors: record the predecessors of a forward one-to-all search
 // without real-time data and vias in state.one_to_all_preds_ (see
 // raptor_state.h). Off by default; the default instantiations are unchanged.
+//
+// WithTransferPruning: a forward one-to-all search without real-time data,
+// vias and predecessors that boards after a footpath only if the footpath is
+// in a kept set (set_transfer_pruning, see transfer_pruning.h). Every
+// footpath is still relaxed for the arrivals the search reports. Off by
+// default; the default instantiations are unchanged.
 template <direction SearchDir,
           bool Rt,
           via_offset_t Vias,
           search_mode SearchMode,
-          bool WithPredecessors = false>
+          bool WithPredecessors = false,
+          bool WithTransferPruning = false>
 struct raptor {
   using algo_state_t = raptor_state;
   using algo_stats_t = raptor_stats;
@@ -47,6 +55,12 @@ struct raptor {
   static_assert(!kPreds || (SearchDir == direction::kForward && !Rt &&
                             Vias == 0U && SearchMode == search_mode::kOneToAll),
                 "predecessors: forward one-to-all without RT and vias only");
+  static constexpr auto const kPrune = WithTransferPruning;
+  static_assert(!kPrune || (SearchDir == direction::kForward && !Rt &&
+                            Vias == 0U && SearchMode == search_mode::kOneToAll &&
+                            !WithPredecessors),
+                "transfer pruning: forward one-to-all without RT, vias and "
+                "predecessors only");
 
   struct transport_times {
     delta_t first_dep_{0};
@@ -138,6 +152,9 @@ struct raptor {
           "one-to-all predecessors: no destinations allowed");
       state_.one_to_all_preds_.resize(n_locations_);
     }
+    if constexpr (kPrune) {
+      state_.transfer_pruning_.resize(n_locations_);
+    }
     reset_arrivals();
 
     if (is_intermodal_dest()) {
@@ -155,6 +172,21 @@ struct raptor {
   }
 
   algo_stats_t get_stats() const { return stats_; }
+
+  // Transfer pruning only: the kept set to board after footpaths with. It must
+  // have been computed for this timetable, profile, class mask and transfer
+  // time settings, and the query may not filter by bike, car, wheelchair or
+  // reservation (the kept set does not cover those filters).
+  void set_transfer_pruning(transfer_pruning const& p) {
+    static_assert(kPrune, "set_transfer_pruning needs WithTransferPruning");
+    utl::verify(p.matches(tt_, prf_idx_, allowed_claszes_,
+                          transfer_time_settings_) &&
+                    !require_bike_transport_ && !require_car_transport_ &&
+                    !is_wheelchair_ && !no_compulsory_reservation_,
+                "transfer pruning: the kept set was computed for other "
+                "settings than this search");
+    pruning_ = &p;
+  }
 
   void fill_bounds(std::size_t const n_rows) {
     auto& s = state_;
@@ -218,6 +250,9 @@ struct raptor {
     if constexpr (SearchMode == search_mode::kOneToAll) {
       utl::fill(state_.one_to_all_arrivals_.entries_, kInvalid);
     }
+    if constexpr (kPrune) {
+      utl::fill(state_.transfer_pruning_.board_times_.entries_, kInvalid);
+    }
   }
 
   void next_start_time() {
@@ -235,6 +270,9 @@ struct raptor {
     if constexpr (Rt) {
       utl::fill(state_.rt_transport_mark_.blocks_, 0U);
     }
+    if constexpr (kPrune) {
+      utl::fill(state_.transfer_pruning_.board_best_, kInvalid);
+    }
   }
 
   void add_start(location_idx_t const l,
@@ -248,6 +286,10 @@ struct raptor {
         get_best(t, to_unix(best_[to_idx(l)][v])));
     round_times_[0U][to_idx(l)][v] =
         get_best(to_delta(t), round_times_[0U][to_idx(l)][v]);
+    if constexpr (kPrune) {
+      auto& board = state_.transfer_pruning_.board_times_[0U][to_idx(l)];
+      board = get_best(to_delta(t), board);
+    }
     state_.station_mark_.set(to_idx(l), true);
   }
 
@@ -261,6 +303,10 @@ struct raptor {
     if constexpr (kPreds) {
       utl::verify(bounds_last_k_ == 0U,
                   "one-to-all predecessors: no bounds allowed");
+    }
+    if constexpr (kPrune) {
+      utl::verify(bounds_last_k_ == 0U && pruning_ != nullptr,
+                  "transfer pruning: needs a kept set and no bounds");
     }
 
     for (auto k = 0U; k != time_at_dest_.size(); ++k) {
@@ -277,6 +323,10 @@ struct raptor {
       for (auto i = 0U; i != n_locations_; ++i) {
         for (auto v = 0U; v != Vias + 1; ++v) {
           best_[i][v] = get_best(round_times_[k][i][v], best_[i][v]);
+        }
+        if constexpr (kPrune) {
+          auto& p = state_.transfer_pruning_;
+          p.board_best_[i] = get_best(p.board_times_[k][i], p.board_best_[i]);
         }
       }
       is_dest_.for_each_set_bit([&](std::uint64_t const i) {
@@ -831,6 +881,9 @@ private:
           auto const relax = [&](int const transfer_time) {
             auto const fp_target_time =
                 clamp(tmp_time + transfer_time + dir(stay.count()));
+            if constexpr (kPrune) {  // a same-stop change may always board
+              relax_board(k, i, fp_target_time);
+            }
             if constexpr (kPreds) {  // a tie with this round's time
               if (fp_target_time == round_times_[k][i][target_v]) {
                 record_walk(k, i, i, fp_target_time,
@@ -874,7 +927,9 @@ private:
             }
             round_times_[k][i][target_v] = fp_target_time;
             best_[i][target_v] = fp_target_time;
-            state_.station_mark_.set(i, true);
+            if constexpr (!kPrune) {  // pruning: marked by relax_board
+              state_.station_mark_.set(i, true);
+            }
             if (is_dest) {
               update_time_at_dest(k, fp_target_time);
             }
@@ -928,6 +983,14 @@ private:
           ++stats_.n_footpaths_visited_;
 
           auto const target = to_idx(fp.target());
+          [[maybe_unused]] auto const kept = [&]() {
+            if constexpr (kPrune) {
+              return pruning_->is_kept(static_cast<std::size_t>(
+                  &fp - tt_.locations_.footpaths_out_[prf_idx_].data_.data()));
+            } else {
+              return true;
+            }
+          }();
 
           for (auto v = 0U; v != Vias + 1; ++v) {
             auto const tmp_time = tmp_[i][v];
@@ -947,6 +1010,11 @@ private:
                           dir(adjusted_transfer_time(transfer_time_settings_,
                                                      fp.duration().count()) +
                               stay.count()));
+                if constexpr (kPrune) {  // boards only over a kept footpath
+                  if (kept) {
+                    relax_board(k, target, fp_target_time);
+                  }
+                }
                 if constexpr (kPreds) {  // a tie with this round's time
                   if (fp_target_time == round_times_[k][target][target_v]) {
                     record_walk(k, i, target, fp_target_time,
@@ -1004,7 +1072,9 @@ private:
                   }
                   round_times_[k][target][target_v] = fp_target_time;
                   best_[target][target_v] = fp_target_time;
-                  state_.station_mark_.set(target, true);
+                  if constexpr (!kPrune) {  // pruning: marked by relax_board
+                    state_.station_mark_.set(target, true);
+                  }
                   if (target_v == Vias && is_dest_[target]) {
                     update_time_at_dest(k, fp_target_time);
                   }
@@ -1557,7 +1627,13 @@ private:
                 ? get_time(et_times_cache[v][0], stop_idx,
                            kFwd ? event_type::kDep : event_type::kArr)
                 : kInvalid;
-        auto const prev_round_time = round_times_[k - 1][l_idx][v];
+        auto const prev_round_time = [&]() {
+          if constexpr (kPrune) {  // the boarding label (Vias == 0)
+            return state_.transfer_pruning_.board_times_[k - 1U][l_idx];
+          } else {
+            return round_times_[k - 1][l_idx][v];
+          }
+        }();
         if (prev_round_time != kInvalid &&
             is_better_or_eq(prev_round_time, et_time_at_stop)) {
           auto const [day, mam] = split(prev_round_time);
@@ -1746,6 +1822,21 @@ private:
     }
   }
 
+  // Transfer pruning: a ready-to-board time at l in round k from a start, a
+  // same-stop change or a kept footpath. Marks l for the next round if it
+  // improves the boarding label (the arrival label is handled as usual).
+  void relax_board(unsigned const k, std::size_t const l, delta_t const t) {
+    static_assert(kPrune);
+    auto& p = state_.transfer_pruning_;
+    if (is_better(t, p.board_best_[l]) &&
+        is_better_loose(t, time_at_dest_[k]) && lb_reachable(l) &&
+        is_better_loose(t + dir(get_lb(l)), time_at_dest_[k])) {
+      p.board_times_[k][l] = t;
+      p.board_best_[l] = t;
+      state_.station_mark_.set(l, true);
+    }
+  }
+
   void update_time_at_dest(unsigned const k, delta_t const t) {
     if constexpr (SearchMode == search_mode::kOneToAll) {
       return;
@@ -1788,6 +1879,8 @@ private:
       started_{};
   [[no_unique_address]] std::
       conditional_t<kPreds, std::uint32_t, std::monostate> touch_count_{};
+  [[no_unique_address]] std::
+      conditional_t<kPrune, transfer_pruning const*, std::monostate> pruning_{};
 };
 
 }  // namespace nigiri::routing

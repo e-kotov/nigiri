@@ -5,6 +5,7 @@
 #include "nigiri/common/delta_t.h"
 #include "nigiri/routing/query.h"
 #include "nigiri/routing/raptor/raptor_state.h"
+#include "nigiri/routing/transfer_pruning.h"
 #include "nigiri/rt/rt_timetable.h"
 #include "nigiri/timetable.h"
 #include "nigiri/types.h"
@@ -34,6 +35,18 @@ raptor_state one_to_all_with_predecessors(timetable const&, query const&);
 void one_to_all_with_predecessors(timetable const&,
                                   query const&,
                                   raptor_state&);
+
+// Forward one-to-all search without real-time data that boards after a
+// footpath only if the footpath is in the kept set (see transfer_pruning.h).
+// Every footpath still gives arrivals. With a kept set computed for the
+// query's profile, class mask and transfer time settings, the arrivals equal
+// those of one_to_all<kForward>(tt, nullptr, q) after the finish rule (strict
+// improvement over the lower rounds). The query may not use vias or the
+// bike, car, wheelchair or reservation filters.
+void one_to_all_with_transfer_pruning(timetable const&,
+                                      query const&,
+                                      transfer_pruning const&,
+                                      raptor_state&);
 
 fastest_offset get_fastest_one_to_all_offsets(timetable const& tt,
                                               raptor_state const& state,

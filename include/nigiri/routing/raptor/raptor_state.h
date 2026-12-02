@@ -79,6 +79,21 @@ struct one_to_all_preds {
   std::vector<std::uint32_t> touch_;  // first ride improvement in that round
 };
 
+// Boarding label of a search with transfer pruning (raptor<..., true>, see
+// transfer_pruning.h). round_times_ and best_ keep the arrival label of the
+// stock search (what one_to_all reports); a stop is boarded in round k + 1
+// from board_times_[k] instead, which only counts the starts, same-stop
+// changes and the footpaths of the kept set. Filled only on request.
+struct transfer_pruning_state {
+  void resize(unsigned const n_locations) {
+    board_times_.resize(kMaxTransfers + 2U, n_locations);
+    board_best_.resize(n_locations);
+  }
+
+  cista::raw::flat_matrix<delta_t> board_times_;
+  std::vector<delta_t> board_best_;
+};
+
 struct raptor_state {
   raptor_state() = default;
   raptor_state(raptor_state const&) = delete;
@@ -170,6 +185,7 @@ struct raptor_state {
   bitvec route_mark_;
   bitvec rt_transport_mark_;
   one_to_all_preds one_to_all_preds_;  // filled only on request (see above)
+  transfer_pruning_state transfer_pruning_;  // filled only on request
 };
 
 }  // namespace nigiri::routing
