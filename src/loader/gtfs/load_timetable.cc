@@ -241,7 +241,8 @@ void load_timetable(loader_config const& config,
             .n_stock_ = f.number_of_iterations(),
             .n_r5_phase0_ = static_cast<std::uint32_t>(std::max(
                 r5_vehicle_count(f.start_s_, f.end_s_, f.headway_s_, 0),
-                0))});
+                0)),
+            .offsets_s_ = {}});
       }
     }
   }
