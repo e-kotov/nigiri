@@ -34,11 +34,20 @@ enum class search_mode { kOneToOne, kOneToAll };
 // WithPredecessors: record the predecessors of a forward one-to-all search
 // without real-time data and vias in state.one_to_all_preds_ (see
 // raptor_state.h). Off by default; the default instantiations are unchanged.
+//
+// BoardSlack (experimental, forward without real-time data only): a trip is
+// boardable at a stop only if it departs at least BoardSlack minutes after
+// the stop's ready time of the previous round (0, the default: at or after
+// the ready time, the stock rule). Only the boarding test changes; every
+// stored arrival, the transfers and the footpaths are as without it. With
+// whole-minute times, BoardSlack = 2 is the strict rule
+// "departure > ready + 60 s". The default instantiations are unchanged.
 template <direction SearchDir,
           bool Rt,
           via_offset_t Vias,
           search_mode SearchMode,
-          bool WithPredecessors = false>
+          bool WithPredecessors = false,
+          std::uint8_t BoardSlack = 0U>
 struct raptor {
   using algo_state_t = raptor_state;
   using algo_stats_t = raptor_stats;
@@ -47,6 +56,9 @@ struct raptor {
   static_assert(!kPreds || (SearchDir == direction::kForward && !Rt &&
                             Vias == 0U && SearchMode == search_mode::kOneToAll),
                 "predecessors: forward one-to-all without RT and vias only");
+  static constexpr auto const kBoardSlack = BoardSlack;
+  static_assert(kBoardSlack == 0U || (SearchDir == direction::kForward && !Rt),
+                "board slack: forward search without RT only");
 
   struct transport_times {
     delta_t first_dep_{0};
@@ -1557,7 +1569,13 @@ private:
                 ? get_time(et_times_cache[v][0], stop_idx,
                            kFwd ? event_type::kDep : event_type::kArr)
                 : kInvalid;
-        auto const prev_round_time = round_times_[k - 1][l_idx][v];
+        auto prev_round_time = round_times_[k - 1][l_idx][v];
+        if constexpr (kBoardSlack != 0U) {
+          // earliest departure that may be boarded (the stored time is kept)
+          if (prev_round_time != kInvalid) {
+            prev_round_time = clamp(prev_round_time + kBoardSlack);
+          }
+        }
         if (prev_round_time != kInvalid &&
             is_better_or_eq(prev_round_time, et_time_at_stop)) {
           auto const [day, mam] = split(prev_round_time);
