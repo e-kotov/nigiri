@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <filesystem>
+#include <map>
 #include <numeric>
 #include <string>
 
@@ -22,6 +23,7 @@
 #include "nigiri/loader/gtfs/feed_info.h"
 #include "nigiri/loader/gtfs/files.h"
 #include "nigiri/loader/gtfs/flex.h"
+#include "nigiri/loader/gtfs/frequency_draws.h"
 #include "nigiri/loader/gtfs/local_to_utc.h"
 #include "nigiri/loader/gtfs/noon_offsets.h"
 #include "nigiri/loader/gtfs/route.h"
@@ -200,6 +202,43 @@ void load_timetable(loader_config const& config,
            route_key_equals>
       route_services;
 
+  // Opt-in frequency record (gtfs/frequency_draws.h); off: nothing below runs.
+  auto* const fd = config.frequency_draws_;
+  auto entry_base = std::vector<std::uint32_t>{};
+  struct frequency_group {
+    route_key_t key_;
+    std::vector<utc_trip> trips_;
+    bool straddle_{false};
+  };
+  auto frequency_groups = std::map<std::string, frequency_group>{};
+  if (fd != nullptr) {
+    entry_base.resize(trip_data.data_.size());
+    for (auto const [i, t] : utl::enumerate(trip_data.data_)) {
+      entry_base[i] = static_cast<std::uint32_t>(fd->entries_.size());
+      if (!t.frequency_.has_value()) {
+        continue;
+      }
+      if (t.block_ != nullptr) {
+        ++fd->n_unrecorded_trips_;
+      }
+      for (auto const [row, f] : utl::enumerate(*t.frequency_)) {
+        fd->entries_.push_back(frequency_entry{
+            .trip_id_ = t.id_,
+            .gtfs_trip_ = static_cast<std::uint32_t>(i),
+            .row_ = static_cast<std::uint32_t>(row),
+            .start_s_ = f.start_s_,
+            .end_s_ = f.end_s_,
+            .headway_s_ = f.headway_s_,
+            .exact_times_ = f.schedule_relationship_ ==
+                            frequency::schedule_relationship::kScheduled,
+            .n_stock_ = f.number_of_iterations(),
+            .n_r5_phase0_ = static_cast<std::uint32_t>(std::max(
+                r5_vehicle_count(f.start_s_, f.end_s_, f.headway_s_, 0),
+                0))});
+      }
+    }
+  }
+
   auto const noon_offsets =
       precompute_noon_offsets(tt, agencies, config.default_tz_);
 
@@ -242,6 +281,49 @@ void load_timetable(loader_config const& config,
     for (auto f = 0U; f < kNumRouteFlags; ++f) {
       apply_flag_seq(static_cast<route_flag>(f), s.trips_);
     }
+    if (fd != nullptr && fd->mode_ == frequency_mode::kDraws &&
+        s.tag_.valid()) {
+      // Own routes per (entry, UTC day offset, timezone offset, day blocks):
+      // in a group every event stays in the same UTC day block for any phase
+      // in [0, headway), so the event order a route needs (loader get_index:
+      // sorted modulo 1440 and in full time, spread below a day) holds
+      // after any retiming. A vehicle whose block changes with the phase
+      // gets a route of its own.
+      auto const& f = (*trip_data.get(gtfs_trip_idx_t{s.tag_.gtfs_trip_})
+                            .frequency_)[s.tag_.row_];
+      auto const k = static_cast<std::int32_t>(s.tag_.k_);
+      auto const max_shift =
+          floor_div(f.start_s_ + (f.headway_s_ - 1) + k * f.headway_s_, 60) -
+          floor_div(f.start_s_ + k * f.headway_s_, 60);
+      auto straddle = false;
+      auto sig = std::string{};
+      auto prev_block = std::numeric_limits<std::int32_t>::min();
+      for (auto const& x : s.utc_times_) {
+        auto const lo = floor_div(static_cast<std::int32_t>(x.count()), 1440);
+        auto const hi = floor_div(
+            static_cast<std::int32_t>(x.count()) + max_shift, 1440);
+        straddle |= lo != hi;
+        if (lo != prev_block) {
+          sig += fmt::format("{}@{},", lo, &x - s.utc_times_.data());
+          prev_block = lo;
+        }
+      }
+      auto const group_key =
+          fmt::format("{}/{}/{}/{}/{}", s.tag_.gtfs_trip_, s.tag_.row_,
+                      s.first_dep_offset_.count(), s.tz_offset_.count(),
+                      straddle ? fmt::format("s{}", s.tag_.k_) : sig);
+      auto& g = frequency_groups[group_key];
+      if (g.trips_.empty()) {
+        auto flags = std::array<bitvec, kNumRouteFlags>{};
+        for (auto i = 0U; i != kNumRouteFlags; ++i) {
+          flags[i] = *flags_seq_ptr_cache[i];
+        }
+        g.key_ = route_key_t{clasz, *stop_seq, std::move(flags)};
+        g.straddle_ = straddle;
+      }
+      g.trips_.emplace_back(std::move(s));
+      return;
+    }
     auto const it = route_services.find(
         route_key_ptr_t{clasz, stop_seq, flags_seq_ptr_cache});
     if (it != end(route_services)) {
@@ -266,7 +348,7 @@ void load_timetable(loader_config const& config,
   auto const add_trip = [&](basic_string<gtfs_trip_idx_t> const& trips,
                             bitfield const* traffic_days) {
     expand_trip(src, trip_data, noon_offsets, tt, trips, traffic_days,
-                tt.date_range_, assistance, add_expanded_trip);
+                tt.date_range_, assistance, add_expanded_trip, fd);
   };
 
   {
@@ -344,6 +426,26 @@ void load_timetable(loader_config const& config,
         add_expanded_trip);
   }
 
+  // kDraws: each frequency group becomes a route of its own (in vehicle
+  // order; the route key is shared, so it is a further sub-route).
+  for (auto& [_, g] : frequency_groups) {
+    std::stable_sort(begin(g.trips_), end(g.trips_),
+                     [](utc_trip const& a, utc_trip const& b) {
+                       return a.tag_.k_ < b.tag_.k_;
+                     });
+    auto const it = route_services.find(g.key_);
+    if (it == end(route_services)) {
+      route_services.emplace(
+          g.key_, std::vector<std::vector<utc_trip>>{std::move(g.trips_)});
+    } else {
+      it->second.emplace_back(std::move(g.trips_));
+    }
+    ++fd->n_frequency_routes_;
+    if (g.straddle_) {
+      ++fd->n_straddle_routes_;
+    }
+  }
+
   {
     auto const timer = scoped_timer{"loader.gtfs.write_trips"};
 
@@ -413,6 +515,13 @@ void load_timetable(loader_config const& config,
           }
 
           assert(s.first_dep_offset_.count() >= -1);
+          if (fd != nullptr && s.tag_.valid()) {
+            fd->vehicles_.push_back(frequency_vehicle{
+                .transport_ = tt.next_transport_idx(),
+                .entry_ = entry_base[s.tag_.gtfs_trip_] + s.tag_.row_,
+                .k_ = s.tag_.k_,
+                .local_first_dep_min_ = s.tag_.local_first_dep_min_});
+          }
           add_transport(
               tt, ctx,
               timetable::transport{

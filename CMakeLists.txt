@@ -127,6 +127,11 @@ add_executable(nigiri-benchmark ${nigiri-benchmark-files})
 target_link_libraries(nigiri-benchmark PRIVATE nigiri boost-program_options ianatzdb-res)
 target_compile_features(nigiri-benchmark PUBLIC cxx_std_23)
 
+# --- FREQUENCY DRAWS SPIKE ---
+add_executable(nigiri-freq-spike exe/freq_spike.cc)
+target_link_libraries(nigiri-freq-spike PRIVATE nigiri ianatzdb-res)
+target_compile_features(nigiri-freq-spike PUBLIC cxx_std_23)
+
 # --- QA ---
 file(GLOB_RECURSE nigiri-qa-files exe/qa.cc)
 add_executable(nigiri-qa ${nigiri-qa-files})

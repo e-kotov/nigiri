@@ -12,6 +12,10 @@ struct shapes_storage;
 struct timetable;
 }  // namespace nigiri
 
+namespace nigiri::loader::gtfs {
+struct frequency_draws;
+}  // namespace nigiri::loader::gtfs
+
 namespace nigiri::loader {
 
 struct loader_config {
@@ -25,6 +29,10 @@ struct loader_config {
   bool extend_calendar_{false};
   std::string user_script_{};
   hash_set<std::string> base_paths_{};
+  // Opt-in (GTFS only): record frequency entries and the transports they
+  // produce here; its mode_ may also change how they are expanded (see
+  // gtfs/frequency_draws.h). nullptr: stock loading.
+  gtfs::frequency_draws* frequency_draws_{nullptr};
 };
 
 struct import_context;

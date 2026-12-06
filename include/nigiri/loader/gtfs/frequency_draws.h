@@ -1,0 +1,58 @@
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "nigiri/types.h"
+
+// Opt-in record of GTFS frequency entries (frequencies.txt) for searches that
+// redraw a phase per frequency entry and iteration (R5-style Monte Carlo
+// draws). The record lives outside the timetable, so a timetable loaded
+// without it, or with mode kMarker, is unchanged. Spike, not a stable API.
+namespace nigiri::loader::gtfs {
+
+enum class frequency_mode : std::uint8_t {
+  // Stock expansion and route grouping; only record which transports each
+  // frequency entry produced. The timetable is the one loaded without record.
+  kMarker,
+  // R5 vehicle count per entry, (end - start) / headway + 1 in seconds with
+  // truncating division, first departures floor((start + k * headway) / 60)
+  // minutes, and the vehicles of an entry in routes of their own, split so
+  // that any phase in [0, headway) keeps each route's event order valid.
+  kDraws
+};
+
+struct frequency_entry {
+  std::string trip_id_;
+  std::uint32_t gtfs_trip_{0U};  // trip index in the GTFS loader
+  std::uint32_t row_{0U};  // position among the trip's frequencies.txt rows
+  std::int32_t start_s_{0}, end_s_{0}, headway_s_{0};  // as in the file
+  bool exact_times_{false};
+  std::uint32_t n_stock_{0U};  // vehicles of the stock minute expansion
+  std::uint32_t n_r5_phase0_{0U};  // R5 vehicle count at phase 0
+};
+
+struct frequency_vehicle {
+  transport_idx_t transport_{transport_idx_t::invalid()};
+  std::uint32_t entry_{0U};  // index into frequency_draws::entries_
+  std::uint32_t k_{0U};  // vehicle number within the entry
+  // first departure in minutes after the local service-day midnight as
+  // expanded (phase 0); retiming shifts the transport by the difference
+  std::int32_t local_first_dep_min_{0};
+};
+
+struct frequency_draws {
+  frequency_mode mode_{frequency_mode::kMarker};
+  std::vector<frequency_entry> entries_;
+  std::vector<frequency_vehicle> vehicles_;
+  // frequency trips expanded together with other trips (block_id groups):
+  // stock expansion, not recorded
+  std::uint32_t n_unrecorded_trips_{0U};
+  // kDraws: routes created for frequency vehicles, and how many of them hold
+  // a single vehicle whose events cross a UTC day boundary for some phase
+  std::uint32_t n_frequency_routes_{0U}, n_straddle_routes_{0U};
+};
+
+}  // namespace nigiri::loader::gtfs

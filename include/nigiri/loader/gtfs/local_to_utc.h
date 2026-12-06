@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+
 #include "date/tz.h"
 
 #include "utl/enumerate.h"
@@ -10,6 +14,7 @@
 #include "utl/zip.h"
 
 #include "nigiri/loader/assistance.h"
+#include "nigiri/loader/gtfs/frequency_draws.h"
 #include "nigiri/loader/gtfs/noon_offsets.h"
 #include "nigiri/loader/gtfs/trip.h"
 #include "nigiri/common/day_list.h"
@@ -19,10 +24,21 @@
 
 namespace nigiri::loader::gtfs {
 
+// Which frequency vehicle an expanded trip is (opt-in record only; invalid
+// otherwise). Never stored in the timetable.
+struct frequency_tag {
+  static constexpr auto kInvalid = std::numeric_limits<std::uint32_t>::max();
+  bool valid() const { return gtfs_trip_ != kInvalid; }
+  std::uint32_t gtfs_trip_{kInvalid};
+  std::uint32_t row_{0U}, k_{0U};
+  std::int32_t local_first_dep_min_{0};
+};
+
 struct frequency_expanded_trip {
   basic_string<gtfs_trip_idx_t> trips_;
   basic_string<duration_t> offsets_;
   bitfield const* traffic_days_;
+  frequency_tag tag_{};
 };
 
 struct utc_trip {
@@ -32,6 +48,7 @@ struct utc_trip {
   basic_string<duration_t> utc_times_;
   bitfield utc_traffic_days_;
   stop_seq_t stop_seq_;
+  frequency_tag tag_{};
 };
 
 inline bool headways_match(trip_data const& trip_data,
@@ -77,15 +94,68 @@ inline bool stays_sorted(trip_data const& trip_data,
   return true;
 };
 
+// R5's vehicle count of a frequency entry for a phase (FastRaptorWorker
+// getRandomFrequencyDepartureTime): Java int division truncates toward zero,
+// as C++ does, so an entry shorter than its phase still runs one vehicle.
+// A headway of zero (R5: division by zero) gives no vehicle here.
+inline std::int32_t r5_vehicle_count(std::int32_t const start_s,
+                                     std::int32_t const end_s,
+                                     std::int32_t const headway_s,
+                                     std::int32_t const phase_s) {
+  return headway_s <= 0 ? 0 : (end_s - (start_s + phase_s)) / headway_s + 1;
+}
+
+// Floor division for possibly negative numerators.
+inline std::int32_t floor_div(std::int32_t const a, std::int32_t const b) {
+  return a / b - ((a % b != 0) && ((a < 0) != (b < 0)) ? 1 : 0);
+}
+
 template <typename Consumer>
 void expand_frequencies(trip_data const& trip_data,
                         basic_string<gtfs_trip_idx_t> const& trips,
                         bitfield const* traffic_days,
-                        Consumer&& consumer) {
+                        Consumer&& consumer,
+                        frequency_draws const* record = nullptr) {
   auto const has_frequency = [&](gtfs_trip_idx_t const i) {
     auto const& t = trip_data.get(i);
     return !t.event_times_.empty() && t.frequency_.has_value();
   };
+
+  if (record != nullptr && trips.size() == 1U && has_frequency(trips[0])) {
+    // Opt-in record. kMarker: the stock expansion below, tagged.
+    // kDraws: R5's vehicle count and second-resolution first departures.
+    auto const t_idx = trips[0];
+    auto const& t = trip_data.get(t_idx);
+    for (auto const [i, freq] : utl::enumerate(*t.frequency_)) {
+      auto const draws = record->mode_ == frequency_mode::kDraws;
+      auto const n =
+          draws ? static_cast<unsigned>(std::max(
+                      r5_vehicle_count(freq.start_s_, freq.end_s_,
+                                       freq.headway_s_, 0),
+                      0))
+                : freq.number_of_iterations();
+      for (auto k = 0U; k < n; ++k) {
+        auto const first_dep =
+            draws ? duration_t{static_cast<duration_t::rep>(floor_div(
+                        freq.start_s_ +
+                            static_cast<std::int32_t>(k) * freq.headway_s_,
+                        60))}
+                  : freq.get_iteration_start_time(k);
+        consumer(frequency_expanded_trip{
+            .trips_ = trips,
+            .offsets_ = basic_string<duration_t>(
+                1U, t.event_times_.front().dep_ - first_dep),
+            .traffic_days_ = traffic_days,
+            .tag_ = frequency_tag{
+                .gtfs_trip_ = to_idx(t_idx),
+                .row_ = static_cast<std::uint32_t>(i),
+                .k_ = k,
+                .local_first_dep_min_ =
+                    static_cast<std::int32_t>(first_dep.count())}});
+      }
+    }
+    return;
+  }
 
   if (utl::any_of(trips, has_frequency)) {
     if (trips.size() == 1U /* shortcut, no checks needed */ ||
@@ -238,7 +308,8 @@ void expand_local_to_utc(trip_data const& trip_data,
                       .trips_ = fet.trips_,
                       .utc_times_ = build_time_string(key),
                       .utc_traffic_days_ = traffic_days,
-                      .stop_seq_ = {}});
+                      .stop_seq_ = {},
+                      .tag_ = fet.tag_});
   }
 }
 
@@ -332,7 +403,8 @@ void expand_assistance(timetable const& tt,
                       .trips_ = ut.trips_,
                       .utc_times_ = ut.utc_times_,
                       .utc_traffic_days_ = traffic_days,
-                      .stop_seq_ = stop_seq});
+                      .stop_seq_ = stop_seq,
+                      .tag_ = ut.tag_});
   }
 }
 
@@ -345,9 +417,11 @@ void expand_trip(source_idx_t const src,
                  bitfield const* traffic_days,
                  interval<date::sys_days> const& selection,
                  assistance_times* assist,
-                 Consumer&& consumer) {
+                 Consumer&& consumer,
+                 frequency_draws const* record = nullptr) {
   expand_frequencies(
-      trip_data, trips, traffic_days, [&](frequency_expanded_trip&& fet) {
+      trip_data, trips, traffic_days,
+      [&](frequency_expanded_trip&& fet) {
         expand_local_to_utc(
             trip_data, noon_offsets, tt, std::move(fet), selection,
             [&](utc_trip&& ut) {
@@ -363,7 +437,8 @@ void expand_trip(source_idx_t const src,
                 consumer(std::move(ut));
               }
             });
-      });
+      },
+      record);
 }
 
 }  // namespace nigiri::loader::gtfs

@@ -384,6 +384,26 @@ trip_data read_trips(
   return ret;
 }
 
+namespace {
+
+// H:MM:SS (hours may exceed 24) to seconds; a missing seconds field reads as 0.
+std::int32_t hhmmss_to_sec(utl::cstr s) {
+  auto h = 0, m = 0, sec = 0;
+  s = s.trim();
+  utl::parse_arg(s, h, 0);
+  if (s) {
+    ++s;
+    utl::parse_arg(s, m, 0);
+    if (s) {
+      ++s;
+      utl::parse_arg(s, sec, 0);
+    }
+  }
+  return h * 3600 + m * 60 + sec;
+}
+
+}  // namespace
+
 void read_frequencies(trip_data& trips, std::string_view file_content) {
   if (file_content.empty()) {
     return;
@@ -441,10 +461,13 @@ void read_frequencies(trip_data& trips, std::string_view file_content) {
                static_cast<int>(
                    std::round(static_cast<float>(headway_secs) / 60.F)),
                1)};
-           frequencies->emplace_back(
+           auto& f = frequencies->emplace_back(
                frequency{hhmm_to_min(freq.start_time_->view()),
                          hhmm_to_min(freq.end_time_->view()), headway_minutes,
                          schedule_relationship});
+           f.start_s_ = hhmmss_to_sec(freq.start_time_->view());
+           f.end_s_ = hhmmss_to_sec(freq.end_time_->view());
+           f.headway_s_ = headway_secs;
          });
 }
 

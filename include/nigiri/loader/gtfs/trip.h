@@ -49,7 +49,13 @@ struct frequency {
       unsigned const iteration) const {
     return start_time_ + iteration * headway_;
   }
-  friend bool operator==(frequency const&, frequency const&) = default;
+  // The second-resolution fields below are not compared: equality keeps the
+  // meaning it had before they were added.
+  friend bool operator==(frequency const& a, frequency const& b) {
+    return a.start_time_ == b.start_time_ && a.end_time_ == b.end_time_ &&
+           a.headway_ == b.headway_ &&
+           a.schedule_relationship_ == b.schedule_relationship_;
+  }
   minutes_after_midnight_t start_time_{0U};
   minutes_after_midnight_t end_time_{0U};
   duration_t headway_{0U};
@@ -57,6 +63,9 @@ struct frequency {
     kScheduled,
     kUnscheduled
   } schedule_relationship_;
+  // As written in frequencies.txt, in seconds (read only by the opt-in
+  // frequency record, see frequency_draws.h).
+  std::int32_t start_s_{0}, end_s_{0}, headway_s_{0};
 };
 
 struct stop_events {
