@@ -445,6 +445,31 @@ int run_fixture(fault const f) {
 
   auto rt = retimer{tt, fd};
   auto s = searcher{tt};
+  auto vehicle_of = std::map<transport_idx_t, std::pair<std::uint32_t, std::uint32_t>>{};
+  auto fixture_routes = std::vector<route_idx_t>{};
+  for (auto const& v : fd.vehicles_) {
+    vehicle_of[v.transport_] = {v.entry_, v.k_};
+    auto const r_idx = tt.transport_route_[v.transport_];
+    if (std::find(begin(fixture_routes), end(fixture_routes), r_idx) ==
+        end(fixture_routes)) {
+      fixture_routes.push_back(r_idx);
+    }
+  }
+  auto const dump_routes = [&](day_idx_t const day) {
+    for (auto const r_idx : fixture_routes) {
+      std::cout << "ROUTE " << r_idx << " order_ok=" << route_order_ok(tt, r_idx)
+                << " active_on_day=" << tt.is_route_active(r_idx, day) << ":";
+      for (auto const t : tt.route_transport_ranges_[r_idx]) {
+        auto const it = vehicle_of.find(t);
+        std::cout << " t" << t << "(e" << (it == end(vehicle_of) ? -1 : static_cast<int>(it->second.first))
+                  << ",k" << (it == end(vehicle_of) ? -1 : static_cast<int>(it->second.second))
+                  << ",dep" << tt.transport_first_dep_[t].count()
+                  << ",act" << tt.is_transport_active(t, day) << ")";
+      }
+      std::cout << "\n";
+    }
+  };
+  auto n_order_bad = 0U;
   auto ids = location_ids(tt);
   auto const day = date::sys_days{date::year{2026} / 10 / 6};
   auto arr = std::vector<std::int32_t>{};
@@ -502,6 +527,9 @@ int run_fixture(fault const f) {
       phase[ref_to_entry[i]] = c.route_ph_[i];
     }
     rt.apply(phase, f);
+    for (auto const r_idx : fixture_routes) {
+      n_order_bad += route_order_ok(tt, r_idx) ? 0U : 1U;
+    }
     s.run(ids.at(std::string{c.from_}),
           unixtime_t{std::chrono::duration_cast<i32_minutes>(
               day.time_since_epoch())} +
@@ -519,6 +547,11 @@ int run_fixture(fault const f) {
       if (got != want) {
         ++n_mismatch;
         ++per_tag[c.tag_].second;
+        if (n_mismatch == 1U) {
+          auto const day_idx = day_idx_t{static_cast<day_idx_t::value_t>(
+              (day - tt.internal_interval_days().from_).count())};
+          dump_routes(day_idx);
+        }
         if (n_mismatch <= 12U) {
           std::cout << "MISMATCH tag=" << c.tag_ << " from=" << c.from_
                     << " to=" << to << " minute=" << c.minute_
@@ -541,8 +574,9 @@ int run_fixture(fault const f) {
                                       : "floor")
             << " cases=" << cases.size() << " checked=" << n_checked
             << " reached_in_reference=" << n_reached
-            << " mismatches=" << n_mismatch << "\n";
-  return n_mismatch == 0U ? 0 : 1;
+            << " mismatches=" << n_mismatch
+            << " route_order_violations=" << n_order_bad << "\n";
+  return n_mismatch == 0U && n_order_bad == 0U ? 0 : 1;
 }
 
 // ---------------------------------------------------------------- feed
