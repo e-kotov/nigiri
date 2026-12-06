@@ -286,18 +286,36 @@ std::unordered_map<std::string, location_idx_t> location_ids(
   return m;
 }
 
+// merge_dupes: Nigiri's default intra-source duplicate merge (finalize). It
+// treats transports on the same stops whose event times differ by at most one
+// minute per event as one, and empties the absorbed one's traffic days. At
+// phase 0 that absorbs frequency vehicles that other phases separate, so
+// draw-mode timetables are loaded without it (a production version would
+// exclude frequency vehicles from the merge instead).
 timetable load_gtfs(loader::dir const& d,
                     std::string const& tz,
                     date::sys_days const from,
                     unsigned const n_days,
-                    gtfs::frequency_draws* fd) {
+                    gtfs::frequency_draws* fd,
+                    bool const merge_dupes = true) {
   auto c = loader::loader_config{.adjust_footpaths_ = true};
   c.default_tz_ = tz;
   c.frequency_draws_ = fd;
+  auto fin = loader::finalize_options{};
+  fin.merge_dupes_intra_src_ = merge_dupes;
   return loader::load(
       std::vector<loader::dir_source>{
           loader::dir_source{.dir_ = d, .loader_config_ = c}},
-      interval<date::sys_days>{from, from + date::days{n_days}});
+      interval<date::sys_days>{from, from + date::days{n_days}}, fin);
+}
+
+// recorded vehicles whose traffic days are empty right after loading
+std::size_t n_absorbed(timetable const& tt, gtfs::frequency_draws const& fd) {
+  return static_cast<std::size_t>(std::count_if(
+      begin(fd.vehicles_), end(fd.vehicles_),
+      [&](gtfs::frequency_vehicle const& v) {
+        return tt.bitfields_[tt.transport_traffic_days_[v.transport_]].none();
+      }));
 }
 
 // ---------------------------------------------------------------- canonical
@@ -520,7 +538,11 @@ int run_fixture(fault const f) {
   auto const d = loader::mem_dir::read(kFixture);
   auto fd = gtfs::frequency_draws{.mode_ = gtfs::frequency_mode::kDraws};
   auto const from = date::sys_days{date::year{2026} / 10 / 5};
-  auto tt = load_gtfs(d, "Etc/UTC", from, 4U, &fd);
+  auto fd_merged = gtfs::frequency_draws{.mode_ = gtfs::frequency_mode::kDraws};
+  auto const tt_merged = load_gtfs(d, "Etc/UTC", from, 4U, &fd_merged, true);
+  auto tt = load_gtfs(d, "Etc/UTC", from, 4U, &fd, false);
+  std::cout << "FIXTURE_ABSORBED with_default_merge=" << n_absorbed(tt_merged, fd_merged)
+            << " without=" << n_absorbed(tt, fd) << "\n";
 
   // entries in kRef order
   auto ref_to_entry = std::vector<std::uint32_t>{};
@@ -714,8 +736,17 @@ int run_feed(args_t const& a) {
   auto const load_mark_ms = ms_since(t1);
   auto fd_draw = gtfs::frequency_draws{.mode_ = gtfs::frequency_mode::kDraws};
   auto const t2 = clk::now();
-  auto tt_draw = load_gtfs(*d, a.tz_, a.from_, a.days_, &fd_draw);
+  auto tt_draw = load_gtfs(*d, a.tz_, a.from_, a.days_, &fd_draw, false);
   auto const load_draw_ms = ms_since(t2);
+  {
+    auto fd_dm = gtfs::frequency_draws{.mode_ = gtfs::frequency_mode::kDraws};
+    auto const tt_dm = load_gtfs(*d, a.tz_, a.from_, a.days_, &fd_dm, true);
+    std::cout << "ABSORBED_AT_LOAD stock_marker=" << n_absorbed(tt_mark, fd_mark)
+              << " of " << fd_mark.vehicles_.size()
+              << " draws_with_default_merge=" << n_absorbed(tt_dm, fd_dm) << " of "
+              << fd_dm.vehicles_.size()
+              << " draws_without_merge=" << n_absorbed(tt_draw, fd_draw) << "\n";
+  }
 
   tt_off.write(a.out_ + "/tt-off.bin");
   tt_mark.write(a.out_ + "/tt-marker.bin");
