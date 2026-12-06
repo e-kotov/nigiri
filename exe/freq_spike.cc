@@ -753,6 +753,8 @@ AG,Fixture,https://example.org,Europe/Berlin
 stop_id,stop_name,stop_lat,stop_lon
 A,A,50.00,8.00
 B,B,50.05,8.00
+C,C,50.10,8.00
+D,D,50.15,8.00
 
 # calendar.txt
 service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
