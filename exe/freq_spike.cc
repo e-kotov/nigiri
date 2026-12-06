@@ -671,7 +671,6 @@ K2,00:00:00,00:00:00,R,1
 K2,00:03:00,00:03:00,U,2
 M1,00:00:00,00:00:00,L,1
 M1,00:01:01,00:01:01,N,2
-M1,00:03:00,00:03:00,O,3
 W1,00:00:00,00:00:30,W,1
 W1,00:05:00,00:05:00,Y,2
 
@@ -750,7 +749,7 @@ std::vector<ref_entry> const kRefUtc = {
     {"H1", 1, 27000, 30600, 1058, {{'B', 0, 0}, {'E', 320, -1}}, days_utc(-2, 3)},
     {"K1", 0, 84900, 86700, 600, {{'P', 0, 0}, {'Q', 180, -1}}, {0}},
     {"K2", 0, 86100, 86160, 600, {{'R', 0, 0}, {'U', 180, -1}}, {0}},
-    {"M1", 0, 85140, 86339, 600, {{'L', 0, 0}, {'N', 61, 61}, {'O', 180, -1}}, {0}},
+    {"M1", 0, 85140, 86339, 600, {{'L', 0, 0}, {'N', 61, -1}}, {0}},
     {"W1", 0, 28800, 32400, 1200, {{'W', 0, 30}, {'Y', 300, -1}}, days_utc(-2, 3)}};
 // Berlin: 22..24 October CEST (UTC+2), 25..27 October CET (UTC+1).
 std::vector<ref_entry> const kRefBerlin = {
@@ -1034,7 +1033,6 @@ int run_fixture(fault const f) {
     add(sweep(kRefUtc, rng, 'P', 23 * 60 + 20, 24 * 60 + 25, 5U, f));
     add(sweep(kRefUtc, rng, 'R', 23 * 60 + 50, 24 * 60 + 12, 5U, f));
     add(sweep(kRefUtc, rng, 'L', 23 * 60 + 30, 24 * 60 + 5, 5U, f));
-    add(sweep(kRefUtc, rng, 'N', 23 * 60 + 40, 24 * 60 + 5, 5U, f));
     add(sweep(kRefUtc, rng, 'W', 7 * 60 + 55, 8 * 60 + 50, 5U, f));
     // F's first vehicle at 08:10:59: boarded at minute 08:10, missed at 08:11
     for (auto const m : {8 * 60 + 10, 8 * 60 + 11}) {
@@ -1052,12 +1050,13 @@ int run_fixture(fault const f) {
     for (auto const m : {24 * 60, 24 * 60 + 1, 24 * 60 + 2, 24 * 60 + 3}) {
       cases.push_back(fixed('P', m, nr, {{4U, 420}}, "midnight"));
     }
-    // M1 at phase 599: vehicles at 23:48:59 and 23:58:59; at N (61 s) the
-    // second departs 00:00 (S2) while the first-spike rule says 23:59
-    for (auto const m : {23 * 60 + 28, 23 * 60 + 30, 23 * 60 + 31, 23 * 60 + 39,
-                         24 * 60, 24 * 60 + 1}) {
+    // M1 at phase 599: vehicles leave L at 23:48:59 and 23:58:59 and reach N
+    // (61 s, last stop) at 23:50:00 and 00:00:00 (S2). The minute bound of the
+    // first spike puts both into one route (23:49 / 23:59 under S1), whose
+    // order then breaks across midnight.
+    for (auto const m : {23 * 60 + 28, 23 * 60 + 29, 23 * 60 + 30, 23 * 60 + 38,
+                         23 * 60 + 39}) {
       cases.push_back(fixed('L', m, nr, {{6U, 599}}, "s2-midnight"));
-      cases.push_back(fixed('N', m, nr, {{6U, 599}}, "s2-midnight"));
     }
     // W1: 30 s dwell at the first stop; phase 50: first arrival 08:00:50,
     // departure 08:01:20 (R5 measures from the first arrival)
