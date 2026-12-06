@@ -27,6 +27,7 @@ enum class frequency_mode : std::uint8_t {
 
 struct frequency_entry {
   std::string trip_id_;
+  std::uint32_t src_{0U};  // timetable source (feed) index
   std::uint32_t gtfs_trip_{0U};  // trip index in the GTFS loader
   std::uint32_t row_{0U};  // position among the trip's frequencies.txt rows
   std::int32_t start_s_{0}, end_s_{0}, headway_s_{0};  // as in the file
@@ -64,7 +65,17 @@ struct frequency_draws {
   // select import days by the phase envelope (false: phase-0 times only).
   bool exact_second_groups_{true};
   bool phase_envelope_{true};
+  // select import days in the UTC frame (false: local service days, stock)
+  bool utc_day_selection_{true};
+  // the record serves exactly one source (feed); set by the first load
+  source_idx_t src_{source_idx_t::invalid()};
 };
+
+// Draw-mode bounds (explicit refusals beyond them): a headway of at most one
+// day keeps every phase shift below one day, so route activity widened by
+// one day and the import envelope cover it; window times up to 48:00:00.
+constexpr auto kMaxDrawHeadwaySeconds = 86400;
+constexpr auto kMaxDrawWindowSeconds = 48 * 3600;
 
 // H:MM:SS (hours may exceed 24) to seconds; -1 if empty or malformed.
 inline std::int32_t hhmmss_to_seconds(std::string_view s) {

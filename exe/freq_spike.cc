@@ -14,7 +14,11 @@
 //     route keeps its event order. A fault must make the check fail.
 //   nigiri-freq-spike refusal
 //     Draw mode must refuse frequency trips in block_id groups and with
-//     stay-seated transfers (marker mode loads them; a plain feed loads).
+//     stay-seated transfers (marker mode loads them; a plain feed loads),
+//     with the intended reason and trip id; controls must load.
+//   nigiri-freq-spike stream [--fault reuse]
+//     Random-stream gate: known answers, forced rejection, minute
+//     sensitivity, sharding invariance.
 //   nigiri-freq-spike feed --gtfs PATH --tz TZ --from YYYY-MM-DD --days N
 //                          --start YYYY-MM-DDTHH:MM (UTC) --out DIR
 //                          [--origins N --minutes W --draws D --seed S]
@@ -35,6 +39,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <tuple>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -55,6 +60,7 @@
 #include "utl/progress_tracker.h"
 #include "utl/verify.h"
 
+#include "nigiri/loader/assistance.h"
 #include "nigiri/loader/dir.h"
 #include "nigiri/loader/gtfs/frequency_draws.h"
 #include "nigiri/loader/gtfs/local_to_utc.h"
@@ -95,32 +101,49 @@ std::uint64_t key_of(std::string_view const s) {
   return h;
 }
 
-// Counter-based phase, keyed by stable keys (origin id, feed entry) and the
-// absolute departure minute, so that a phase does not depend on thread count,
-// origin order, batching or sharding, and any (origin, minute, draw, entry)
-// can be recomputed alone. Bounded without modulo bias (rejection below
-// 2^64 mod n).
+// Counter-based phase, keyed by stable keys (origin id, source-scoped feed
+// entry) and the absolute departure minute, so that a phase does not depend on
+// thread count, origin order, batching or sharding, and any (origin, minute,
+// draw, entry) can be recomputed alone.
+std::uint64_t phase_key(std::uint64_t const seed,
+                        std::uint64_t const origin_key,
+                        std::int64_t const unix_minute,
+                        std::uint64_t const draw,
+                        std::uint64_t const entry_key) {
+  auto h = splitmix(seed);
+  h = splitmix(h ^ origin_key);
+  h = splitmix(h ^ static_cast<std::uint64_t>(unix_minute));
+  h = splitmix(h ^ (draw + 0x200000000ULL));
+  return splitmix(h ^ entry_key);
+}
+
+// Uniform in [0, n) without modulo bias: values below 2^64 mod n are
+// rejected and replaced by splitmix(value).
+std::uint64_t bounded(std::uint64_t h, std::uint64_t const n,
+                      unsigned* rejections = nullptr) {
+  auto const threshold = (0ULL - n) % n;  // 2^64 mod n
+  while (h < threshold) {
+    h = splitmix(h);
+    if (rejections != nullptr) {
+      ++*rejections;
+    }
+  }
+  return h % n;
+}
+
 std::int32_t draw_phase(std::uint64_t const seed,
                         std::uint64_t const origin_key,
                         std::int64_t const unix_minute,
                         std::uint64_t const draw,
                         std::uint64_t const entry_key,
                         std::int32_t const headway_s) {
-  auto h = splitmix(seed);
-  h = splitmix(h ^ origin_key);
-  h = splitmix(h ^ static_cast<std::uint64_t>(unix_minute));
-  h = splitmix(h ^ (draw + 0x200000000ULL));
-  h = splitmix(h ^ entry_key);
-  auto const n = static_cast<std::uint64_t>(headway_s);
-  auto const threshold = (0ULL - n) % n;  // 2^64 mod n
-  while (h < threshold) {
-    h = splitmix(h);
-  }
-  return static_cast<std::int32_t>(h % n);
+  return static_cast<std::int32_t>(
+      bounded(phase_key(seed, origin_key, unix_minute, draw, entry_key),
+              static_cast<std::uint64_t>(headway_s)));
 }
 
 std::uint64_t entry_key(gtfs::frequency_entry const& e) {
-  return key_of(fmt::format("0/{}#{}", e.trip_id_, e.row_));
+  return key_of(fmt::format("{}/{}#{}", e.src_, e.trip_id_, e.row_));
 }
 
 // Planted faults (routing side or loader switch); each must fail the fixture.
@@ -133,7 +156,8 @@ enum class fault {
   kNoDisable,  // the vehicle beyond R5's count is not switched off
   kS1Groups,  // loader groups vehicles by minute bounds (first spike)
   kEnvelope,  // loader selects import days by phase-0 times only
-  kS1Times  // event minutes floor(first) + floor(offset) instead of exact
+  kS1Times,  // event minutes floor(first) + floor(offset) instead of exact
+  kLocalDays  // loader selects import days by local service-day dates
 };
 
 fault parse_fault(std::string_view const s) {
@@ -146,6 +170,7 @@ fault parse_fault(std::string_view const s) {
   if (s == "s1groups") return fault::kS1Groups;
   if (s == "envelope") return fault::kEnvelope;
   if (s == "s1times") return fault::kS1Times;
+  if (s == "localdays") return fault::kLocalDays;
   throw std::runtime_error{"unknown fault"};
 }
 
@@ -451,7 +476,8 @@ timetable load_gtfs(loader::dir const& d,
                     date::sys_days const from,
                     unsigned const n_days,
                     gtfs::frequency_draws* fd,
-                    bool const merge_dupes = true) {
+                    bool const merge_dupes = true,
+                    loader::assistance_times* assistance = nullptr) {
   auto c = loader::loader_config{.adjust_footpaths_ = true};
   c.default_tz_ = tz;
   c.frequency_draws_ = fd;
@@ -460,7 +486,8 @@ timetable load_gtfs(loader::dir const& d,
   return loader::load(
       std::vector<loader::dir_source>{
           loader::dir_source{.dir_ = d, .loader_config_ = c}},
-      interval<date::sys_days>{from, from + date::days{n_days}}, fin);
+      interval<date::sys_days>{from, from + date::days{n_days}}, fin,
+      assistance);
 }
 
 // recorded vehicles whose traffic days are empty right after loading
@@ -493,10 +520,15 @@ std::string stop_bits(stop const s) {
 // fares, flex, booking rules, per-section route flags, lower-bound graphs.
 void canon_dump(timetable const& tt, std::string const& path) {
   auto lines = std::vector<std::string>{};
+  // source-scoped location ids (feeds may reuse stop ids)
   auto const id = [&](location_idx_t const l) {
-    return l == location_idx_t::invalid()
-               ? std::string{"-"}
-               : std::string{tt.locations_.ids_[l].view()};
+    if (l == location_idx_t::invalid()) {
+      return std::string{"-"};
+    }
+    auto const src = to_idx(l) < tt.locations_.src_.size()
+                         ? static_cast<int>(to_idx(tt.locations_.src_[l]))
+                         : -1;
+    return fmt::format("{}:{}", src, tt.locations_.ids_[l].view());
   };
   for (auto li = 0U; li != tt.n_locations(); ++li) {
     auto const l = location_idx_t{li};
@@ -580,7 +612,7 @@ void canon_dump(timetable const& tt, std::string const& path) {
     for (auto const t : tt.route_transport_ranges_[r_idx]) {
       members.push_back(transport_key(t));
     }
-    std::sort(begin(members), end(members));
+    // members stay in route order (the order the trip search relies on)
     auto seq = std::string{};
     for (auto const s : tt.route_location_seq_[r_idx]) {
       seq += fmt::format("{}:{},", id(stop{s}.location_idx()), stop_bits(stop{s}));
@@ -639,11 +671,17 @@ N,N,50.55,8.00
 O,O,50.60,8.00
 W,W,50.65,8.00
 Y,Y,50.70,8.00
+J,J,50.75,8.00
+Z,Z,50.80,8.00
 
 # calendar.txt
 service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
 S,1,1,1,1,1,1,1,20261001,20261031
 T,0,1,0,0,0,0,0,20261006,20261006
+
+# calendar_dates.txt
+service_id,date,exception_type
+CD,20261006,1
 
 # routes.txt
 route_id,agency_id,route_short_name,route_long_name,route_type
@@ -655,6 +693,7 @@ K,AG,K,,3
 K2,AG,K2,,3
 M,AG,M,,3
 WR,AG,WR,,3
+V,AG,V,,3
 
 # trips.txt
 route_id,service_id,trip_id
@@ -666,6 +705,7 @@ K,T,K1
 K2,T,K2
 M,T,M1
 WR,S,W1
+V,CD,V1
 
 # stop_times.txt
 trip_id,arrival_time,departure_time,stop_id,stop_sequence
@@ -686,6 +726,8 @@ M1,00:00:00,00:00:00,L,1
 M1,00:01:01,00:01:01,N,2
 W1,00:00:00,00:00:30,W,1
 W1,00:05:00,00:05:00,Y,2
+V1,00:00:00,00:00:00,J,1
+V1,00:04:00,00:04:00,Z,2
 
 # frequencies.txt
 trip_id,start_time,end_time,headway_secs,exact_times
@@ -697,6 +739,7 @@ K1,23:35:00,24:05:00,600,0
 K2,23:55:00,23:56:00,600,0
 M1,23:39:00,23:58:59,600,0
 W1,08:00:00,09:00:00,1200,0
+V1,07:00:00,08:00:00,900,0
 )";
 
 // Agency timezone Europe/Berlin (CEST until Sunday 25 October 03:00, CET
@@ -713,24 +756,71 @@ B,B,50.05,8.00
 
 # calendar.txt
 service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
-S,1,1,1,1,1,1,1,20261020,20261031
+S,1,1,1,1,1,1,1,20261001,20261031
 
 # routes.txt
 route_id,agency_id,route_short_name,route_long_name,route_type
 Z,AG,Z,,3
+Z2,AG,Z2,,3
 
 # trips.txt
 route_id,service_id,trip_id
 Z,S,Z1
+Z2,S,Z2
 
 # stop_times.txt
 trip_id,arrival_time,departure_time,stop_id,stop_sequence
 Z1,00:00:00,00:00:00,A,1
 Z1,00:03:00,00:03:00,B,2
+Z2,00:00:00,00:00:00,C,1
+Z2,00:03:00,00:03:00,D,2
 
 # frequencies.txt
 trip_id,start_time,end_time,headway_secs,exact_times
 Z1,23:35:00,24:05:00,600,0
+Z2,00:05:00,00:15:00,600,0
+)";
+
+// America/Los_Angeles: PDT (UTC-7) in October; daylight time starts on
+// Sunday 8 March 2026 (02:00 -> 03:00). Service times count from noon - 12 h
+// of the service day (GTFS), as Nigiri converts them.
+constexpr auto kFixtureLa = R"(
+# agency.txt
+agency_id,agency_name,agency_url,agency_timezone
+AG,Fixture,https://example.org,America/Los_Angeles
+
+# stops.txt
+stop_id,stop_name,stop_lat,stop_lon
+A,A,34.00,-118.00
+B,B,34.05,-118.00
+C,C,34.10,-118.00
+D,D,34.15,-118.00
+
+# calendar.txt
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+S,1,1,1,1,1,1,1,20260301,20261031
+
+# routes.txt
+route_id,agency_id,route_short_name,route_long_name,route_type
+L1,AG,L1,,3
+L2,AG,L2,,3
+
+# trips.txt
+route_id,service_id,trip_id
+L1,S,L1
+L2,S,L2
+
+# stop_times.txt
+trip_id,arrival_time,departure_time,stop_id,stop_sequence
+L1,00:00:00,00:00:00,A,1
+L1,00:03:00,00:03:00,B,2
+L2,00:00:00,00:00:00,C,1
+L2,00:05:00,00:05:00,D,2
+
+# frequencies.txt
+trip_id,start_time,end_time,headway_secs,exact_times
+L1,20:55:00,21:05:00,600,0
+L2,01:30:00,03:30:00,1800,0
 )";
 
 // The reference knows the fixtures only from the constants below: seconds
@@ -763,11 +853,29 @@ std::vector<ref_entry> const kRefUtc = {
     {"K1", 0, 84900, 86700, 600, {{'P', 0, 0}, {'Q', 180, -1}}, {0}},
     {"K2", 0, 86100, 86160, 600, {{'R', 0, 0}, {'U', 180, -1}}, {0}},
     {"M1", 0, 85140, 86339, 600, {{'L', 0, 0}, {'N', 61, -1}}, {0}},
-    {"W1", 0, 28800, 32400, 1200, {{'W', 0, 30}, {'Y', 300, -1}}, days_utc(-2, 3)}};
+    {"W1", 0, 28800, 32400, 1200, {{'W', 0, 30}, {'Y', 300, -1}}, days_utc(-2, 3)},
+    // service from calendar_dates.txt only (Tuesday 6 October)
+    {"V1", 0, 25200, 28800, 900, {{'J', 0, 0}, {'Z', 240, -1}}, {0}}};
 // Berlin: 22..24 October CEST (UTC+2), 25..27 October CET (UTC+1).
 std::vector<ref_entry> const kRefBerlin = {
     {"Z1", 0, 84900, 86700, 600, {{'A', 0, 0}, {'B', 180, -1}},
      {-2 * 1440 - 120, -1440 - 120, -120, 1440 - 60, 2 * 1440 - 60, 3 * 1440 - 60}}};
+// Berlin, rider minutes from 2026-10-07 00:00 UTC (CEST, UTC+2): Z2's
+// vehicles of service day 8 October leave at 00:05 local = 22:05 UTC 7 Oct.
+std::vector<ref_entry> const kRefBerlinOct7 = {
+    {"Z2", 0, 300, 900, 600, {{'C', 0, 0}, {'D', 180, -1}},
+     {-1440 - 120, -120, 1440 - 120}}};
+// Los Angeles, rider minutes from 2026-10-07 00:00 UTC (PDT, UTC-7): L1's
+// vehicles of service day 6 October leave at 20:55 local = 03:55 UTC 7 Oct.
+std::vector<ref_entry> const kRefLaOct7 = {
+    {"L1", 0, 75300, 75900, 600, {{'A', 0, 0}, {'B', 180, -1}},
+     {-2 * 1440 + 420, -1440 + 420}}};
+// Los Angeles, rider minutes from 2026-03-08 00:00 UTC. Noon - 12 h of the
+// service day in UTC: 7 March (PST) 08:00 UTC, 8 March (PDT at noon) 07:00 UTC
+// (01:30 service time = 08:30 UTC, wall clock 01:30 PST would be 09:30 UTC).
+std::vector<ref_entry> const kRefLaSpring = {
+    {"L2", 0, 5400, 12600, 1800, {{'C', 0, 0}, {'D', 300, -1}},
+     {-2 * 1440 + 480, -1440 + 480, 420, 1440 + 420}}};
 constexpr auto kTransferMin = 2;  // loader_config default_transfer_time_
 constexpr auto kMaxTravel = 240;
 
@@ -1021,6 +1129,7 @@ int run_fixture(fault const f) {
     auto fd = gtfs::frequency_draws{.mode_ = gtfs::frequency_mode::kDraws};
     fd.exact_second_groups_ = f != fault::kS1Groups;
     fd.phase_envelope_ = f != fault::kEnvelope;
+    fd.utc_day_selection_ = f != fault::kLocalDays;
     return fd;
   };
   auto const nr = kRefUtc.size();
@@ -1047,6 +1156,7 @@ int run_fixture(fault const f) {
     add(sweep(kRefUtc, rng, 'R', 23 * 60 + 50, 24 * 60 + 12, 5U, f));
     add(sweep(kRefUtc, rng, 'L', 23 * 60 + 30, 24 * 60 + 5, 5U, f));
     add(sweep(kRefUtc, rng, 'W', 7 * 60 + 55, 8 * 60 + 50, 5U, f));
+    add(sweep(kRefUtc, rng, 'J', 6 * 60 + 55, 8 * 60 + 10, 5U, f));
     // F's first vehicle at 08:10:59: boarded at minute 08:10, missed at 08:11
     for (auto const m : {8 * 60 + 10, 8 * 60 + 11}) {
       cases.push_back(fixed('A', m, nr, {{0U, 659}}, "boundary"));
@@ -1076,7 +1186,7 @@ int run_fixture(fault const f) {
     for (auto const m : {8 * 60, 8 * 60 + 1, 8 * 60 + 2}) {
       cases.push_back(fixed('W', m, nr, {{7U, 50}}, "dwell"));
     }
-    check_load("utc", tt, fd, kRefUtc, true, cases, "ABCDEPQRULNOWY",
+    check_load("utc", tt, fd, kRefUtc, true, cases, "ABCDEPQRULNOWYJZ",
                unix_day(date::sys_days{date::year{2026} / 10 / 6}), f, n);
   }
 
@@ -1118,13 +1228,52 @@ int run_fixture(fault const f) {
                unix_day(date::sys_days{date::year{2026} / 10 / 24}), f, n);
   }
 
+  // One-day UTC imports at a UTC day boundary: service whose local date is
+  // outside the import day but whose UTC times are inside must be kept.
+  {
+    auto const d = loader::mem_dir::read(kFixtureBerlin);
+    auto fd = draws_record();
+    auto tt = load_gtfs(d, "Europe/Berlin",
+                        date::sys_days{date::year{2026} / 10 / 7}, 1U, &fd, false);
+    auto cases = sweep(kRefBerlinOct7, rng, 'C', 21 * 60 + 55, 22 * 60 + 30, 5U, f);
+    for (auto& c : cases) {
+      c.tag_ = "utc-boundary";
+    }
+    check_load("berlin-oct7", tt, fd, kRefBerlinOct7, false, cases, "CD",
+               unix_day(date::sys_days{date::year{2026} / 10 / 7}), f, n);
+  }
+  {
+    auto const d = loader::mem_dir::read(kFixtureLa);
+    auto fd = draws_record();
+    auto tt = load_gtfs(d, "America/Los_Angeles",
+                        date::sys_days{date::year{2026} / 10 / 7}, 1U, &fd, false);
+    auto cases = sweep(kRefLaOct7, rng, 'A', 3 * 60 + 45, 4 * 60 + 20, 5U, f);
+    for (auto& c : cases) {
+      c.tag_ = "utc-boundary";
+    }
+    check_load("la-oct7", tt, fd, kRefLaOct7, false, cases, "AB",
+               unix_day(date::sys_days{date::year{2026} / 10 / 7}), f, n);
+  }
+  {
+    auto const d = loader::mem_dir::read(kFixtureLa);
+    auto fd = draws_record();
+    auto tt = load_gtfs(d, "America/Los_Angeles",
+                        date::sys_days{date::year{2026} / 3 / 7}, 3U, &fd, false);
+    auto cases = sweep(kRefLaSpring, rng, 'C', 8 * 60, 12 * 60, 3U, f);
+    for (auto& c : cases) {
+      c.tag_ = "spring-forward";
+    }
+    check_load("la-spring", tt, fd, kRefLaSpring, false, cases, "CD",
+               unix_day(date::sys_days{date::year{2026} / 3 / 8}), f, n);
+  }
+
   for (auto const& [tag, v] : n.per_tag_) {
     std::cout << "FIXTURE_TAG " << tag << " checked=" << v.first
               << " mismatches=" << v.second << "\n";
   }
   static constexpr char const* kNames[] = {
       "none", "reuse", "minute", "floor", "routedays",
-      "nodisable", "s1groups", "envelope", "s1times"};
+      "nodisable", "s1groups", "envelope", "s1times", "localdays"};
   std::cout << "FIXTURE_RESULT fault=" << kNames[static_cast<int>(f)]
             << " cases=" << n.cases_ << " checked=" << n.checked_
             << " reached_in_reference=" << n.reached_
@@ -1136,9 +1285,15 @@ int run_fixture(fault const f) {
   return n.mismatches_ == 0U && n.order_bad_ == 0U ? 0 : 1;
 }
 
-// Draw mode must refuse feeds whose frequency trips it cannot handle.
-int run_refusal() {
-  auto const base = std::string{R"(
+// Draw mode must refuse, with the intended reason and the trip id, what it
+// does not handle; controls must load. Marker mode loads every single-feed
+// case.
+std::string refusal_feed(std::string_view const route_type,
+                         std::string_view const trips,
+                         std::string_view const stop_times,
+                         std::string_view const frequencies,
+                         std::string_view const extra = "") {
+  return fmt::format(R"(
 # agency.txt
 agency_id,agency_name,agency_url,agency_timezone
 AG,Fixture,https://example.org,Etc/UTC
@@ -1155,67 +1310,242 @@ S,1,1,1,1,1,1,1,20261001,20261031
 
 # routes.txt
 route_id,agency_id,route_short_name,route_long_name,route_type
-R1,AG,R1,,3
+R1,AG,R1,,{}
 
+# trips.txt
+{}
 # stop_times.txt
-trip_id,arrival_time,departure_time,stop_id,stop_sequence
-T1,00:00:00,00:00:00,A,1
-T1,00:05:00,00:05:00,B,2
-T2,08:30:00,08:30:00,B,1
-T2,08:40:00,08:40:00,C,2
-
+{}
 # frequencies.txt
 trip_id,start_time,end_time,headway_secs,exact_times
-T1,08:00:00,09:00:00,600,0
-)"};
-  auto const variants = std::vector<std::pair<std::string, std::string>>{
-      {"block", base + R"(
-# trips.txt
-route_id,service_id,trip_id,block_id
-R1,S,T1,b1
-R1,S,T2,b1
-)"},
-      {"stay-seated", base + R"(
-# trips.txt
-route_id,service_id,trip_id
-R1,S,T1
-R1,S,T2
+{}
+{})",
+                     route_type, trips, stop_times, frequencies, extra);
+}
 
-# transfers.txt
-from_stop_id,to_stop_id,from_trip_id,to_trip_id,transfer_type
-B,B,T1,T2,4
-)"},
-      {"plain (control)", base + R"(
-# trips.txt
-route_id,service_id,trip_id
-R1,S,T1
-R1,S,T2
-)"}};
+int run_refusal() {
+  constexpr auto kTrips = "route_id,service_id,trip_id\nR1,S,T1\nR1,S,T2\n";
+  constexpr auto kTimes =
+      "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+      "T1,00:00:00,00:00:00,A,1\nT1,00:05:00,00:05:00,B,2\n"
+      "T2,08:30:00,08:30:00,B,1\nT2,08:40:00,08:40:00,C,2\n";
+  constexpr auto kFreq = "T1,08:00:00,09:00:00,600,0\n";
+  struct variant {
+    std::string name_, text_;
+    std::string reason_;  // expected in the message; empty: must load
+    std::string trip_;  // expected in the message
+    bool assistance_{false}, second_feed_{false}, marker_refused_{false};
+    // stock expansion (marker mode) would wrap (end - start) / headway to a
+    // huge unsigned vehicle count (trip.h number_of_iterations): not loaded
+    bool marker_skip_{false};
+  };
+  auto const v = std::vector<variant>{
+      {"plain (control)", refusal_feed("3", kTrips, kTimes, kFreq), "", ""},
+      {"touching windows (control)",
+       refusal_feed("3", kTrips, kTimes,
+                    "T1,08:00:00,09:00:00,600,0\nT1,09:00:00,10:00:00,900,0\n"),
+       "", ""},
+      {"headway 0", refusal_feed("3", kTrips, kTimes, "T1,08:00:00,09:00:00,0,0\n"),
+       "headway outside", "T1"},
+      {"headway above one day",
+       refusal_feed("3", kTrips, kTimes, "T1,08:00:00,09:00:00,86460,0\n"),
+       "headway outside", "T1"},
+      {"window ends before it starts",
+       refusal_feed("3", kTrips, kTimes, "T1,09:00:00,08:00:00,600,0\n"),
+       "window outside", "T1", false, false, false, true},
+      {"window beyond 48:00:00",
+       refusal_feed("3", kTrips, kTimes, "T1,47:00:00,49:00:00,600,0\n"),
+       "window outside", "T1"},
+      {"overlapping windows",
+       refusal_feed("3", kTrips, kTimes,
+                    "T1,08:00:00,09:00:00,600,0\nT1,08:30:00,10:00:00,900,0\n"),
+       "overlapping windows", "T1"},
+      {"block",
+       refusal_feed("3",
+                    "route_id,service_id,trip_id,block_id\nR1,S,T1,b1\nR1,S,T2,b1\n",
+                    kTimes, kFreq),
+       "block_id group", "T1"},
+      {"stay-seated",
+       refusal_feed("3", kTrips, kTimes, kFreq,
+                    "\n# transfers.txt\nfrom_stop_id,to_stop_id,from_trip_id,"
+                    "to_trip_id,transfer_type\nB,B,T1,T2,4\n"),
+       "block_id group, stay-seated", "T1"},
+      {"interpolated stop time",
+       refusal_feed("3", kTrips,
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                    "T1,00:00:00,00:00:00,A,1\nT1,,,B,2\nT1,00:10:00,00:10:00,C,3\n"
+                    "T2,08:30:00,08:30:00,B,1\nT2,08:40:00,08:40:00,C,2\n",
+                    kFreq),
+       "stop times not complete", "T1"},
+      {"assistance hours (long-distance class)",
+       refusal_feed("102", kTrips, kTimes, kFreq), "assistance hours", "T1",
+       true},
+      {"second feed reusing trip id T1",
+       refusal_feed("3", kTrips, kTimes, kFreq), "multi-feed", "", false, true,
+       true}};
   auto ok = true;
-  for (auto const& [name, text] : variants) {
-    auto const d = loader::mem_dir::read(text);
-    auto const from = date::sys_days{date::year{2026} / 10 / 5};
+  auto const from = date::sys_days{date::year{2026} / 10 / 5};
+  for (auto const& x : v) {
+    auto assist = loader::read_assistance(
+        "name,lat,lng,time\nX,50.00,8.00,Mo-Su 06:00-22:00\n");
+    auto const d = loader::mem_dir::read(x.text_);
+    // the second feed: same trip id, other offsets
+    auto const d2 = loader::mem_dir::read(refusal_feed(
+        "3", "route_id,service_id,trip_id\nR1,S,T1\n",
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+        "T1,00:00:00,00:00:00,A,1\nT1,00:07:00,00:07:00,B,2\n",
+        "T1,10:00:00,11:00:00,1200,0\n"));
+    auto const load = [&](gtfs::frequency_draws* fd) -> std::string {
+      try {
+        auto c = loader::loader_config{.adjust_footpaths_ = true};
+        c.default_tz_ = "Etc/UTC";
+        c.frequency_draws_ = fd;
+        auto srcs = std::vector<loader::dir_source>{
+            loader::dir_source{.dir_ = d, .loader_config_ = c}};
+        if (x.second_feed_) {
+          srcs.push_back(loader::dir_source{.dir_ = d2, .loader_config_ = c});
+        }
+        auto fin = loader::finalize_options{};
+        fin.merge_dupes_intra_src_ = false;
+        loader::load(srcs, interval<date::sys_days>{from, from + date::days{2}},
+                     fin, x.assistance_ ? &assist : nullptr);
+        return "";
+      } catch (std::exception const& e) {
+        return e.what();
+      }
+    };
     auto marker = gtfs::frequency_draws{.mode_ = gtfs::frequency_mode::kMarker};
-    auto marker_ok = true;
-    try {
-      load_gtfs(d, "Etc/UTC", from, 2U, &marker, true);
-    } catch (std::exception const&) {
-      marker_ok = false;
-    }
+    auto const marker_msg = x.marker_skip_ ? std::string{} : load(&marker);
     auto draws = gtfs::frequency_draws{.mode_ = gtfs::frequency_mode::kDraws};
-    auto refused = std::string{};
-    try {
-      load_gtfs(d, "Etc/UTC", from, 2U, &draws, false);
-    } catch (std::exception const& e) {
-      refused = e.what();
-    }
-    auto const control = name.starts_with("plain");
-    auto const pass = marker_ok && (control ? refused.empty() : !refused.empty());
+    auto const msg = load(&draws);
+    auto const marker_pass = x.marker_refused_ ? marker_msg.find(x.reason_) !=
+                                                     std::string::npos
+                                               : marker_msg.empty();
+    auto const pass =
+        marker_pass &&
+        (x.reason_.empty()
+             ? msg.empty()
+             : (msg.find(x.reason_) != std::string::npos &&
+                msg.find(x.trip_) != std::string::npos));
     ok &= pass;
-    std::cout << "REFUSAL case=" << name << " marker_loads=" << marker_ok
-              << " draws_refused=" << !refused.empty() << " pass=" << pass
-              << (refused.empty() ? "" : " message=" + refused) << "\n";
+    std::cout << "REFUSAL case=\"" << x.name_ << "\" expected=\""
+              << (x.reason_.empty() ? "loads" : x.reason_) << "\" pass=" << pass
+              << " message=\"" << msg << "\" marker=\""
+              << (marker_msg.empty() ? "loads" : marker_msg) << "\"\n";
   }
+  return ok ? 0 : 1;
+}
+
+// Production random stream gate: known answers (independent Python
+// implementation, analysis/rng_kat.py), a forced rejection, sensitivity to a
+// reused minute, invariance under sharding/batching.
+int run_stream(fault const f) {
+  auto ok = true;
+  struct kat {
+    std::uint64_t seed_;
+    std::string_view origin_;
+    std::int64_t minute_;
+    std::uint64_t draw_;
+    std::string_view entry_;
+    std::int32_t h_;
+    std::uint64_t key_o_, key_e_;
+    std::int32_t phase_;
+  };
+  auto const kats = std::vector<kat>{
+      {1, "PB1", 29812020, 0, "0/101-I-D-B23#0", 1200, 10188062759809207826ULL,
+       7133863888961707692ULL, 79},
+      {1, "PB1", 29812021, 0, "0/101-I-D-B23#0", 1200, 10188062759809207826ULL,
+       7133863888961707692ULL, 176},
+      {1, "PB1", 29812020, 1, "0/101-I-D-B23#0", 1200, 10188062759809207826ULL,
+       7133863888961707692ULL, 216},
+      {20261206, "A", 29812020, 4, "1/101-I-D-B23#0", 1058,
+       12638222384927744748ULL, 12008428783353295447ULL, 341},
+      {7, "origin-x", 0, 0, "0/T#3", 90, 18204049066738223642ULL,
+       10521049380149223290ULL, 7}};
+  for (auto const& k : kats) {
+    auto const ko = key_of(k.origin_), ke = key_of(k.entry_);
+    auto const p = draw_phase(k.seed_, ko, k.minute_, k.draw_, ke, k.h_);
+    auto const pass = ko == k.key_o_ && ke == k.key_e_ && p == k.phase_;
+    ok &= pass;
+    std::cout << "STREAM_KAT origin=" << k.origin_ << " minute=" << k.minute_
+              << " draw=" << k.draw_ << " entry=" << k.entry_ << " phase=" << p
+              << " expected=" << k.phase_ << " pass=" << pass << "\n";
+  }
+  {
+    constexpr auto n = (1ULL << 63U) + 1ULL;  // 2^64 mod n = 2^63 - 1
+    for (auto const& [in, want] :
+         std::vector<std::pair<std::uint64_t, std::uint64_t>>{
+             {5ULL, 8851510909817143860ULL},
+             {123456789ULL, 918200842745717ULL}}) {
+      auto rej = 0U;
+      auto const out = bounded(in, n, &rej);
+      auto const pass = out == want && rej == 2U;
+      ok &= pass;
+      std::cout << "STREAM_REJECTION in=" << in << " out=" << out
+                << " rejections=" << rej << " pass=" << pass << "\n";
+    }
+  }
+  {
+    // minute sensitivity: consecutive minutes share a phase about 1/h of the
+    // time; a reused minute (fault) shares it always
+    constexpr auto h = 1200;
+    auto same = 0U, pairs = 0U;
+    for (auto e = 0U; e != 200U; ++e) {
+      auto const ek = key_of(fmt::format("0/E{}#0", e));
+      for (auto m = 0; m != 120; ++m) {
+        auto const mm = 29812020 + (f == fault::kReuse ? 0 : m);
+        auto const p0 = draw_phase(1, key_of("O"), mm, 0, ek, h);
+        auto const p1 = draw_phase(
+            1, key_of("O"), 29812020 + (f == fault::kReuse ? 0 : m + 1), 0, ek, h);
+        same += p0 == p1 ? 1U : 0U;
+        ++pairs;
+      }
+    }
+    auto const share = static_cast<double>(same) / pairs;
+    auto const pass = share < 0.01;
+    ok &= pass;
+    std::cout << "STREAM_MINUTES pairs=" << pairs << " equal_share=" << share
+              << " expected~" << 1.0 / h << " pass=" << pass << "\n";
+  }
+  {
+    // the same cells computed origin-major and in shuffled batches
+    auto a = std::map<std::tuple<int, int, int, int>, std::int32_t>{};
+    for (auto o = 0; o != 40; ++o) {
+      for (auto m = 0; m != 30; ++m) {
+        for (auto d = 0; d != 5; ++d) {
+          for (auto e = 0; e != 20; ++e) {
+            a[{o, m, d, e}] = draw_phase(
+                9, key_of(fmt::format("o{}", o)), 29812020 + m,
+                static_cast<std::uint64_t>(d), key_of(fmt::format("0/E{}#0", e)),
+                600 + 37 * e);
+          }
+        }
+      }
+    }
+    auto cells = std::vector<std::tuple<int, int, int, int>>{};
+    for (auto const& [k, _] : a) {
+      cells.push_back(k);
+    }
+    auto rng = std::mt19937_64{3U};
+    std::shuffle(begin(cells), end(cells), rng);
+    auto diff = 0U;
+    for (auto b = 0U; b < cells.size(); b += 97U) {  // batches of 97
+      for (auto i = b; i < std::min<std::size_t>(cells.size(), b + 97U); ++i) {
+        auto const [o, m, d, e] = cells[i];
+        diff += draw_phase(9, key_of(fmt::format("o{}", o)), 29812020 + m,
+                           static_cast<std::uint64_t>(d),
+                           key_of(fmt::format("0/E{}#0", e)), 600 + 37 * e) !=
+                        a[cells[i]]
+                    ? 1U
+                    : 0U;
+      }
+    }
+    auto const pass = diff == 0U;
+    ok &= pass;
+    std::cout << "STREAM_SHARDING cells=" << cells.size() << " differing=" << diff
+              << " pass=" << pass << "\n";
+  }
+  std::cout << "STREAM_RESULT pass=" << ok << "\n";
   return ok ? 0 : 1;
 }
 
@@ -1550,6 +1880,9 @@ int main(int ac, char** av) {
     }
     if (args[0] == "refusal") {
       return run_refusal();
+    }
+    if (args[0] == "stream") {
+      return run_stream(parse_fault(get("--fault").value_or("none")));
     }
     if (args[0] == "canon") {
       auto const tt = timetable::read(get("--tt").value());

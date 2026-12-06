@@ -35,6 +35,8 @@ struct frequency_tag {
   // kDraws: minutes by which a phase can delay this vehicle's events beyond
   // their phase-0 times (import-day selection uses the whole envelope)
   std::int32_t envelope_min_{0};
+  // kDraws: select import days by the UTC times of the vehicle's events
+  bool utc_select_{false};
 };
 
 struct frequency_expanded_trip {
@@ -159,7 +161,8 @@ void expand_frequencies(trip_data const& trip_data,
                 // (first-stop dwell and stop offsets read in seconds)
                 .envelope_min_ = (draws && record->phase_envelope_)
                                      ? (freq.headway_s_ + 59) / 60 + 2
-                                     : 0}});
+                                     : 0,
+                .utc_select_ = draws && record->utc_day_selection_}});
       }
     }
     return;
@@ -254,8 +257,18 @@ void expand_local_to_utc(trip_data const& trip_data,
   auto prev_it = utc_time_traffic_days.end();
   for (auto day = tt_interval.from_; day != tt_interval.to_;
        day += date::days{1}) {
-    auto const service_days =
+    auto service_days =
         interval{day + first_day_offset, day + last_day_offset + date::days{1}};
+    if (fet.tag_.utc_select_) {
+      // Draw mode: the UTC days the vehicle's events (with the phase
+      // envelope) fall on, not the local service-day dates.
+      auto const local_idx = static_cast<std::size_t>((day - tt_interval.from_).count());
+      auto const tz = noon_offsets.at(local_idx).count();
+      auto const fd_utc = floor_div(first_dep_time.count() - tz, 1440);
+      auto const ld_utc = floor_div(last_arr_time.count() - tz, 1440);
+      service_days = interval{day + date::days{fd_utc},
+                              day + date::days{ld_utc} + date::days{1}};
+    }
     if (!selection.overlaps(service_days)) {
       continue;
     }

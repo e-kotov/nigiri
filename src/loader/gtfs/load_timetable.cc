@@ -218,7 +218,23 @@ void load_timetable(loader_config const& config,
     bool straddle_{false};
   };
   auto frequency_groups = std::map<std::string, frequency_group>{};
+  // Draw-mode refusals name the reason and the first trip concerned.
+  auto const refuse = [](std::string_view const reason,
+                         std::vector<std::string> const& trips) {
+    if (!trips.empty()) {
+      throw utl::fail("frequency draws refused ({}): {} trip(s), first {}",
+                      reason, trips.size(), trips.front());
+    }
+  };
   if (fd != nullptr) {
+    // One record serves one source: entry and trip indices are feed-local.
+    if (fd->src_ != source_idx_t::invalid() && fd->src_ != src) {
+      throw utl::fail(
+          "frequency draws refused (multi-feed): the record already holds "
+          "source {}, now source {}; draw mode supports one GTFS feed",
+          to_idx(fd->src_), to_idx(src));
+    }
+    fd->src_ = src;
     entry_base.resize(trip_data.data_.size());
     for (auto const [i, t] : utl::enumerate(trip_data.data_)) {
       entry_base[i] = static_cast<std::uint32_t>(fd->entries_.size());
@@ -231,6 +247,7 @@ void load_timetable(loader_config const& config,
       for (auto const [row, f] : utl::enumerate(*t.frequency_)) {
         fd->entries_.push_back(frequency_entry{
             .trip_id_ = t.id_,
+            .src_ = to_idx(src),
             .gtfs_trip_ = static_cast<std::uint32_t>(i),
             .row_ = static_cast<std::uint32_t>(row),
             .start_s_ = f.start_s_,
@@ -248,23 +265,58 @@ void load_timetable(loader_config const& config,
   }
 
   if (fd != nullptr && fd->mode_ == frequency_mode::kDraws) {
-    // Draw mode supports single frequency trips only. Trips joined to others
-    // (block_id groups, stay-seated transfers) would fall back to the stock
-    // expansion silently, so the import is refused and names them.
-    auto refused = std::vector<std::string>{};
+    // Draw mode supports single frequency trips within explicit bounds; any
+    // other frequency trip makes the import fail instead of falling back to
+    // the stock expansion silently.
+    auto bad_headway = std::vector<std::string>{},
+         bad_window = std::vector<std::string>{},
+         overlap = std::vector<std::string>{},
+         joined = std::vector<std::string>{},
+         assisted = std::vector<std::string>{};
     for (auto const& t : trip_data.data_) {
-      if (t.frequency_.has_value() &&
-          (t.block_ != nullptr || t.has_seated_transfers() ||
-           !t.flex_time_windows_.empty())) {
-        refused.push_back(t.id_);
+      if (!t.frequency_.has_value()) {
+        continue;
+      }
+      auto windows = std::vector<std::pair<std::int32_t, std::int32_t>>{};
+      for (auto const& f : *t.frequency_) {
+        if (f.headway_s_ <= 0 || f.headway_s_ > kMaxDrawHeadwaySeconds) {
+          bad_headway.push_back(t.id_);
+        }
+        if (f.start_s_ < 0 || f.end_s_ < f.start_s_ ||
+            f.end_s_ > kMaxDrawWindowSeconds) {
+          bad_window.push_back(t.id_);
+        }
+        windows.emplace_back(f.start_s_, f.end_s_);
+      }
+      std::sort(begin(windows), end(windows));
+      for (auto i = 1U; i < windows.size(); ++i) {
+        if (windows[i].first < windows[i - 1U].second) {  // touching is fine
+          overlap.push_back(t.id_);
+          break;
+        }
+      }
+      if (t.block_ != nullptr || t.has_seated_transfers() ||
+          !t.flex_time_windows_.empty()) {
+        joined.push_back(t.id_);
+      }
+      if (assistance != nullptr) {
+        auto const c =
+            t.clasz_.has_value()
+                ? *t.clasz_
+                : to_clasz(to_idx(tt.route_ids_[src].route_id_type_[t.route_]));
+        if (c == clasz::kHighSpeed || c == clasz::kLongDistance ||
+            c == clasz::kNight) {
+          assisted.push_back(t.id_);
+        }
       }
     }
-    if (!refused.empty()) {
-      throw utl::fail(
-          "frequency draws: {} frequency trip(s) in block_id groups, "
-          "stay-seated transfers or flex are not supported, e.g. {}",
-          refused.size(), refused.front());
-    }
+    refuse("headway outside 1..86400 s", bad_headway);
+    refuse("window outside 0..48:00:00 or ending before it starts", bad_window);
+    refuse("overlapping windows of one trip", overlap);
+    refuse("block_id group, stay-seated transfer or flex", joined);
+    // Assistance (wheelchair) eligibility is evaluated at the loaded event
+    // times and would not follow a retimed vehicle.
+    refuse("assistance hours apply to the trip's class", assisted);
 
     // Template times in seconds (Nigiri keeps hh:mm only), relative to the
     // template's first arrival, in Nigiri event order.
@@ -320,12 +372,7 @@ void load_timetable(loader_config const& config,
         bad.push_back(t.id_);
       }
     }
-    if (!bad.empty()) {
-      throw utl::fail(
-          "frequency draws: {} frequency trip(s) without complete, ordered "
-          "hh:mm:ss stop times (interpolation is not supported), e.g. {}",
-          bad.size(), bad.front());
-    }
+    refuse("stop times not complete, ordered hh:mm:ss", bad);
   }
 
   auto const noon_offsets =
