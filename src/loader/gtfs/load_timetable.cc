@@ -8,7 +8,14 @@
 
 #include "utl/get_or_create.h"
 #include "utl/helpers/algorithm.h"
+#include "utl/lookup.h"
+#include "utl/parser/buf_reader.h"
+#include "utl/parser/csv.h"
+#include "utl/parser/csv_range.h"
+#include "utl/parser/line_range.h"
+#include "utl/pipes/for_each.h"
 #include "utl/progress_tracker.h"
+#include "utl/verify.h"
 
 #include "cista/hash.h"
 #include "cista/mmap.h"
@@ -239,6 +246,87 @@ void load_timetable(loader_config const& config,
     }
   }
 
+  if (fd != nullptr && fd->mode_ == frequency_mode::kDraws) {
+    // Draw mode supports single frequency trips only. Trips joined to others
+    // (block_id groups, stay-seated transfers) would fall back to the stock
+    // expansion silently, so the import is refused and names them.
+    auto refused = std::vector<std::string>{};
+    for (auto const& t : trip_data.data_) {
+      if (t.frequency_.has_value() &&
+          (t.block_ != nullptr || t.has_seated_transfers() ||
+           !t.flex_time_windows_.empty())) {
+        refused.push_back(t.id_);
+      }
+    }
+    if (!refused.empty()) {
+      throw utl::fail(
+          "frequency draws: {} frequency trip(s) in block_id groups, "
+          "stay-seated transfers or flex are not supported, e.g. {}",
+          refused.size(), refused.front());
+    }
+
+    // Template times in seconds (Nigiri keeps hh:mm only), relative to the
+    // template's first arrival, in Nigiri event order.
+    struct csv_stop_time {
+      utl::csv_col<utl::cstr, UTL_NAME("trip_id")> trip_id_;
+      utl::csv_col<utl::cstr, UTL_NAME("arrival_time")> arr_;
+      utl::csv_col<utl::cstr, UTL_NAME("departure_time")> dep_;
+      utl::csv_col<std::uint32_t, UTL_NAME("stop_sequence")> seq_;
+    };
+    auto rows = hash_map<std::uint32_t,
+                         std::vector<std::array<std::int32_t, 3>>>{};
+    utl::line_range{utl::make_buf_reader(load(kStopTimesFile).data())}  //
+        | utl::csv<csv_stop_time>()  //
+        | utl::for_each([&](csv_stop_time const& r) {
+            auto const idx =
+                utl::lookup(trip_data.trips_, r.trip_id_->trim().view());
+            if (!idx.has_value() ||
+                !trip_data.data_[*idx].frequency_.has_value()) {
+              return;
+            }
+            rows[to_idx(*idx)].push_back(
+                {static_cast<std::int32_t>(*r.seq_),
+                 hhmmss_to_seconds(r.arr_->view()),
+                 hhmmss_to_seconds(r.dep_->view())});
+          });
+    auto bad = std::vector<std::string>{};
+    for (auto& e : fd->entries_) {
+      auto const& t = trip_data.get(gtfs_trip_idx_t{e.gtfs_trip_});
+      auto it = rows.find(e.gtfs_trip_);
+      if (it == end(rows) || it->second.size() != t.stop_seq_.size()) {
+        bad.push_back(t.id_);
+        continue;
+      }
+      auto& v = it->second;
+      std::sort(begin(v), end(v));
+      auto const arr0 = v.front()[1] >= 0 ? v.front()[1] : v.front()[2];
+      auto ok = arr0 >= 0;
+      e.offsets_s_.clear();
+      for (auto i = 0U; ok && i != v.size(); ++i) {
+        if (i != 0U) {
+          ok &= v[i][1] >= 0;
+          e.offsets_s_.push_back(v[i][1] - arr0);
+        }
+        if (i + 1U != v.size()) {
+          ok &= v[i][2] >= 0;
+          e.offsets_s_.push_back(v[i][2] - arr0);
+        }
+      }
+      for (auto i = 1U; ok && i < e.offsets_s_.size(); ++i) {
+        ok &= e.offsets_s_[i] >= e.offsets_s_[i - 1U];
+      }
+      if (!ok) {
+        bad.push_back(t.id_);
+      }
+    }
+    if (!bad.empty()) {
+      throw utl::fail(
+          "frequency draws: {} frequency trip(s) without complete, ordered "
+          "hh:mm:ss stop times (interpolation is not supported), e.g. {}",
+          bad.size(), bad.front());
+    }
+  }
+
   auto const noon_offsets =
       precompute_noon_offsets(tt, agencies, config.default_tz_);
 
@@ -292,26 +380,51 @@ void load_timetable(loader_config const& config,
       auto const& f = (*trip_data.get(gtfs_trip_idx_t{s.tag_.gtfs_trip_})
                             .frequency_)[s.tag_.row_];
       auto const k = static_cast<std::int32_t>(s.tag_.k_);
-      auto const max_shift =
-          floor_div(f.start_s_ + (f.headway_s_ - 1) + k * f.headway_s_, 60) -
-          floor_div(f.start_s_ + k * f.headway_s_, 60);
       auto straddle = false;
       auto sig = std::string{};
       auto prev_block = std::numeric_limits<std::int32_t>::min();
-      for (auto const& x : s.utc_times_) {
-        auto const lo = floor_div(static_cast<std::int32_t>(x.count()), 1440);
-        auto const hi = floor_div(
-            static_cast<std::int32_t>(x.count()) + max_shift, 1440);
+      auto const add_block = [&](std::int32_t const lo, std::int32_t const hi,
+                                 std::size_t const e) {
         straddle |= lo != hi;
         if (lo != prev_block) {
-          sig += fmt::format("{}@{},", lo, &x - s.utc_times_.data());
+          sig += fmt::format("{}@{},", lo, e);
           prev_block = lo;
         }
+      };
+      if (fd->exact_second_groups_) {
+        // Exact event seconds (the second-resolution rule), in the UTC frame
+        // of this transport: local - timezone offset - first-departure day.
+        auto const& e = fd->entries_[entry_base[s.tag_.gtfs_trip_] + s.tag_.row_];
+        auto const frame = static_cast<std::int32_t>(s.tz_offset_.count()) * 60 +
+                           static_cast<std::int32_t>(s.first_dep_offset_.count()) *
+                               86400;
+        for (auto i = 0U; i != e.offsets_s_.size(); ++i) {
+          auto const x0 = f.start_s_ + k * f.headway_s_ + e.offsets_s_[i] - frame;
+          add_block(floor_div(x0, 86400), floor_div(x0 + f.headway_s_ - 1, 86400),
+                    i);
+        }
+      } else {
+        // First spike: minute-resolution bound (misses S2 crossings).
+        auto const max_shift =
+            floor_div(f.start_s_ + (f.headway_s_ - 1) + k * f.headway_s_, 60) -
+            floor_div(f.start_s_ + k * f.headway_s_, 60);
+        for (auto const& x : s.utc_times_) {
+          add_block(floor_div(static_cast<std::int32_t>(x.count()), 1440),
+                    floor_div(static_cast<std::int32_t>(x.count()) + max_shift,
+                              1440),
+                    static_cast<std::size_t>(&x - s.utc_times_.data()));
+        }
+      }
+      // Assistance (wheelchair) variants per day change the stop sequence:
+      // they must not share a route with other variants.
+      auto variant = std::string{};
+      for (auto const sv : s.stop_seq_) {
+        variant += fmt::format("{},", sv);
       }
       auto const group_key =
-          fmt::format("{}/{}/{}/{}/{}", s.tag_.gtfs_trip_, s.tag_.row_,
+          fmt::format("{}/{}/{}/{}/{}/{}", s.tag_.gtfs_trip_, s.tag_.row_,
                       s.first_dep_offset_.count(), s.tz_offset_.count(),
-                      straddle ? fmt::format("s{}", s.tag_.k_) : sig);
+                      straddle ? fmt::format("s{}", s.tag_.k_) : sig, variant);
       auto& g = frequency_groups[group_key];
       if (g.trips_.empty()) {
         auto flags = std::array<bitvec, kNumRouteFlags>{};

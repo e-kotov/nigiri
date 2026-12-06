@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "nigiri/types.h"
@@ -32,6 +33,10 @@ struct frequency_entry {
   bool exact_times_{false};
   std::uint32_t n_stock_{0U};  // vehicles of the stock minute expansion
   std::uint32_t n_r5_phase0_{0U};  // R5 vehicle count at phase 0
+  // kDraws: template event times in seconds relative to the template's first
+  // ARRIVAL (R5's base, TripSchedule), in Nigiri event order (event 0 = first
+  // departure, i.e. the first-stop dwell; then arrival/departure per stop).
+  std::vector<std::int32_t> offsets_s_;
 };
 
 struct frequency_vehicle {
@@ -53,6 +58,39 @@ struct frequency_draws {
   // kDraws: routes created for frequency vehicles, and how many of them hold
   // a single vehicle whose events cross a UTC day boundary for some phase
   std::uint32_t n_frequency_routes_{0U}, n_straddle_routes_{0U};
+  // kDraws switches kept for the spike's planted faults (both true = correct):
+  // group vehicles by the day blocks of their exact event seconds over all
+  // phases (false: the minute-resolution bound of the first spike), and
+  // select import days by the phase envelope (false: phase-0 times only).
+  bool exact_second_groups_{true};
+  bool phase_envelope_{true};
 };
+
+// H:MM:SS (hours may exceed 24) to seconds; -1 if empty or malformed.
+inline std::int32_t hhmmss_to_seconds(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '"')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '"' || s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
+  std::int32_t f[3] = {0, 0, 0};
+  auto i = 0U;
+  auto digits = false;
+  for (auto const c : s) {
+    if (c == ':') {
+      if (!digits || ++i == 3U) {
+        return -1;
+      }
+      digits = false;
+    } else if (c >= '0' && c <= '9') {
+      f[i] = f[i] * 10 + (c - '0');
+      digits = true;
+    } else {
+      return -1;
+    }
+  }
+  return (digits && i == 2U) ? f[0] * 3600 + f[1] * 60 + f[2] : -1;
+}
 
 }  // namespace nigiri::loader::gtfs

@@ -32,6 +32,9 @@ struct frequency_tag {
   std::uint32_t gtfs_trip_{kInvalid};
   std::uint32_t row_{0U}, k_{0U};
   std::int32_t local_first_dep_min_{0};
+  // kDraws: minutes by which a phase can delay this vehicle's events beyond
+  // their phase-0 times (import-day selection uses the whole envelope)
+  std::int32_t envelope_min_{0};
 };
 
 struct frequency_expanded_trip {
@@ -151,7 +154,12 @@ void expand_frequencies(trip_data const& trip_data,
                 .row_ = static_cast<std::uint32_t>(i),
                 .k_ = k,
                 .local_first_dep_min_ =
-                    static_cast<std::int32_t>(first_dep.count())}});
+                    static_cast<std::int32_t>(first_dep.count()),
+                // headway, plus 2 min for the second-resolution floors
+                // (first-stop dwell and stop offsets read in seconds)
+                .envelope_min_ = (draws && record->phase_envelope_)
+                                     ? (freq.headway_s_ + 59) / 60 + 2
+                                     : 0}});
       }
     }
     return;
@@ -236,7 +244,8 @@ void expand_local_to_utc(trip_data const& trip_data,
       fet.offsets_.back();
   auto const last_arr_time =
       trip_data.get(fet.trips_.back()).event_times_.back().arr_ -
-      fet.offsets_.back();
+      fet.offsets_.back() +
+      duration_t{static_cast<duration_t::rep>(fet.tag_.envelope_min_)};
   auto const first_day_offset = (first_dep_time / 1_days) * date::days{1};
   auto const last_day_offset = (last_arr_time / 1_days) * date::days{1};
 
