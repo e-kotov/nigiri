@@ -268,7 +268,7 @@ struct searcher {
   timetable const& tt_;
   r::raptor_state state_;
   bitvec is_dest_;
-  std::array<bitvec, kMaxVias> is_via_;
+  std::array<bitvec, r::kMaxVias> is_via_;
   std::vector<std::uint16_t> dist_to_dest_;
   std::vector<std::uint16_t> lb_;
 };
@@ -695,7 +695,8 @@ int run_feed(args_t const& a) {
       }
     }
     auto phase = std::vector<std::int32_t>(fd_draw.entries_.size(), 0);
-    auto bad_total = 0U, off_total = std::size_t{0U};
+    auto bad_total = 0U;
+    auto off_total = std::size_t{0U};
     for (auto i = 0U; i != a.retime_checks_; ++i) {
       for (auto const [ei, e] : utl::enumerate(fd_draw.entries_)) {
         phase[ei] = draw_phase(a.seed_, 0xFFFF, i, 0, ei, e.headway_s_);
