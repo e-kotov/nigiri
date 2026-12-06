@@ -501,19 +501,28 @@ void canon_dump(timetable const& tt, std::string const& path) {
   for (auto li = 0U; li != tt.n_locations(); ++li) {
     auto const l = location_idx_t{li};
     auto const c = tt.locations_.coordinates_[l];
+    auto const& L = tt.locations_;
     lines.push_back(fmt::format(
-        "L|{}|{}|{:.7f}|{:.7f}|{}|{}|{}", id(l), to_idx(tt.locations_.src_[l]),
-        c.lat_, c.lng_, static_cast<int>(tt.locations_.types_[l]),
-        id(tt.locations_.parents_[l]),
-        static_cast<int>(tt.locations_.transfer_time_[l].count())));
+        "L|{}|{}|{:.7f}|{:.7f}|{}|{}|{}", id(l),
+        li < L.src_.size() ? static_cast<int>(to_idx(L.src_[l])) : -1, c.lat_,
+        c.lng_, li < L.types_.size() ? static_cast<int>(L.types_[l]) : -1,
+        li < L.parents_.size() ? id(L.parents_[l]) : std::string{"?"},
+        li < L.transfer_time_.size()
+            ? static_cast<int>(L.transfer_time_[l].count())
+            : -1));
     for (auto prf = 0U; prf != kNProfiles; ++prf) {
-      for (auto const& fp : tt.locations_.footpaths_out_[prf][l]) {
-        lines.push_back(fmt::format("F|{}|out|{}|{}|{}", prf, id(l),
-                                    id(fp.target()), fp.duration().count()));
+      // profiles without footpaths have empty tables
+      if (li < tt.locations_.footpaths_out_[prf].size()) {
+        for (auto const& fp : tt.locations_.footpaths_out_[prf][l]) {
+          lines.push_back(fmt::format("F|{}|out|{}|{}|{}", prf, id(l),
+                                      id(fp.target()), fp.duration().count()));
+        }
       }
-      for (auto const& fp : tt.locations_.footpaths_in_[prf][l]) {
-        lines.push_back(fmt::format("F|{}|in|{}|{}|{}", prf, id(l),
-                                    id(fp.target()), fp.duration().count()));
+      if (li < tt.locations_.footpaths_in_[prf].size()) {
+        for (auto const& fp : tt.locations_.footpaths_in_[prf][l]) {
+          lines.push_back(fmt::format("F|{}|in|{}|{}|{}", prf, id(l),
+                                      id(fp.target()), fp.duration().count()));
+        }
       }
     }
   }
@@ -521,8 +530,12 @@ void canon_dump(timetable const& tt, std::string const& path) {
     auto trips = std::vector<std::string>{};
     for (auto const m : tt.transport_to_trip_section_[t]) {
       for (auto const trp : tt.merged_trips_[m]) {
-        trips.emplace_back(fmt::format("{}:{}", to_idx(tt.trip_id_src_[trp]),
-                                       tt.trip_id_strings_[trp].view()));
+        trips.emplace_back(fmt::format(
+            "{}:{}",
+            to_idx(trp) < tt.trip_id_src_.size()
+                ? std::to_string(to_idx(tt.trip_id_src_[trp]))
+                : std::string{"?"},
+            tt.trip_id_strings_[trp].view()));
       }
     }
     trips.erase(std::unique(begin(trips), end(trips)), end(trips));
