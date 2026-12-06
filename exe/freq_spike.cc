@@ -31,6 +31,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -94,14 +95,36 @@ std::int32_t draw_phase(std::uint64_t const seed,
   return static_cast<std::int32_t>(h % static_cast<std::uint64_t>(headway_s));
 }
 
-enum class fault { kNone, kReuse, kMinute, kFloor };
+enum class fault { kNone, kReuse, kMinute, kFloor, kRouteDays };
 
 fault parse_fault(std::string_view const s) {
   if (s == "none") return fault::kNone;
   if (s == "reuse") return fault::kReuse;
   if (s == "minute") return fault::kMinute;
   if (s == "floor") return fault::kFloor;
+  if (s == "routedays") return fault::kRouteDays;
   throw std::runtime_error{"unknown fault"};
+}
+
+// The loader derives a route's traffic days from its transports' phase-0
+// event day offsets (init_finish.cc rebuild_route_traffic_days), and the trip
+// search skips a day on which the route is not active. A vehicle that a phase
+// moves across midnight then needs the next day too: widen every route that
+// holds recorded vehicles by one day (a superset; each transport's own
+// traffic days still decide).
+std::size_t widen_route_days(timetable& tt, gtfs::frequency_draws const& fd) {
+  auto routes = std::set<route_idx_t>{};
+  for (auto const& v : fd.vehicles_) {
+    routes.insert(tt.transport_route_[v.transport_]);
+  }
+  for (auto const r : routes) {
+    auto const bf = tt.bitfields_[tt.route_traffic_days_[r]];
+    auto const wide = bf | (bf << 1U);
+    tt.route_traffic_days_[r] = bitfield_idx_t{
+        static_cast<bitfield_idx_t::value_t>(tt.bitfields_.size())};
+    tt.bitfields_.emplace_back(wide);
+  }
+  return routes.size();
 }
 
 // ---------------------------------------------------------------- retiming
@@ -428,10 +451,13 @@ B,B,50.05,8.00
 C,C,50.10,8.00
 D,D,50.15,8.00
 E,E,50.20,8.00
+P,P,50.30,8.00
+Q,Q,50.35,8.00
 
 # calendar.txt
 service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
 S,1,1,1,1,1,1,1,20261001,20261031
+T,0,1,0,0,0,0,0,20261006,20261006
 
 # routes.txt
 route_id,agency_id,route_short_name,route_long_name,route_type
@@ -439,6 +465,7 @@ F,AG,F,,3
 G,AG,G,,3
 H,AG,H,,3
 X,AG,X,,3
+K,AG,K,,3
 
 # trips.txt
 route_id,service_id,trip_id
@@ -446,6 +473,7 @@ F,S,F1
 G,S,G1
 H,S,H1
 X,S,X1
+K,T,K1
 
 # stop_times.txt
 trip_id,arrival_time,departure_time,stop_id,stop_sequence
@@ -458,6 +486,8 @@ H1,00:00:00,00:00:00,B,1
 H1,00:05:20,00:05:20,E,2
 X1,08:30:00,08:30:00,A,1
 X1,08:41:00,08:41:00,C,2
+K1,00:00:00,00:00:00,P,1
+K1,00:03:00,00:03:00,Q,2
 
 # frequencies.txt
 trip_id,start_time,end_time,headway_secs,exact_times
@@ -465,6 +495,7 @@ F1,08:00:00,09:00:00,1200,0
 G1,10:00:00,10:01:00,90,0
 H1,07:00:00,07:20:00,90,0
 H1,07:30:00,08:30:00,1058,0
+K1,23:35:00,24:05:00,600,0
 )";
 
 // The reference knows the fixture only from its constants above.
@@ -480,7 +511,11 @@ std::vector<ref_entry> const kRef = {
     {"F1", 0, 8 * 3600, 9 * 3600, 1200, {{'A', 0}, {'B', 7}}, {{'B', 7}, {'C', 15}}},
     {"G1", 0, 10 * 3600, 10 * 3600 + 60, 90, {{'A', 0}}, {{'D', 12}}},
     {"H1", 0, 7 * 3600, 7 * 3600 + 1200, 90, {{'B', 0}}, {{'E', 5}}},
-    {"H1", 1, 7 * 3600 + 1800, 8 * 3600 + 1800, 1058, {{'B', 0}}, {{'E', 5}}}};
+    {"H1", 1, 7 * 3600 + 1800, 8 * 3600 + 1800, 1058, {{'B', 0}}, {{'E', 5}}},
+    // Tuesday 6 October only; vehicles at 23:35, 23:45, 23:55, 24:05 (+phase),
+    // 3 min to Q: the 23:55 vehicle lies wholly before midnight at phase 0 and
+    // departs after midnight for phases >= 300 s
+    {"K1", 0, 23 * 3600 + 2100, 24 * 3600 + 300, 600, {{'P', 0}}, {{'Q', 3}}}};
 constexpr auto kTransferMin = 2;  // loader_config default_transfer_time_
 
 // earliest arrival (minutes after midnight) at `to` riding entry e from `at`
@@ -566,6 +601,9 @@ int run_fixture(fault const f) {
             << " routes=" << tt.n_routes() << "\n";
 
   auto rt = retimer{tt, fd};
+  if (f != fault::kRouteDays) {
+    std::cout << "ROUTE_DAYS_WIDENED " << widen_route_days(tt, fd) << "\n";
+  }
   auto s = searcher{tt};
   auto vehicle_of = std::map<transport_idx_t, std::pair<std::uint32_t, std::uint32_t>>{};
   auto fixture_routes = std::vector<route_idx_t>{};
@@ -640,15 +678,21 @@ int run_fixture(fault const f) {
   };
   add_sweep('A', 7 * 60 + 50, 8 * 60 + 45);
   add_sweep('B', 6 * 60 + 58, 8 * 60 + 40);
+  add_sweep('P', 23 * 60 + 20, 24 * 60 + 25);
   // explicit edges: F's first vehicle at 08:10:59 (sub-minute boundary);
   // the 60 s entry with a 90 s headway and an 80 s phase (one vehicle).
   for (auto const m : {8 * 60 + 10, 8 * 60 + 11}) {
-    auto ph = std::vector<std::int32_t>{659, 0, 0, 0};
+    auto ph = std::vector<std::int32_t>{659, 0, 0, 0, 0};
     cases.push_back({'A', m, ph, ph, "boundary"});
   }
   for (auto const m : {9 * 60 + 59, 10 * 60, 10 * 60 + 1, 10 * 60 + 2}) {
-    auto ph = std::vector<std::int32_t>{0, 80, 0, 0};
+    auto ph = std::vector<std::int32_t>{0, 80, 0, 0, 0};
     cases.push_back({'A', m, ph, ph, "short-entry"});
+  }
+  // the 23:55 vehicle with a 420 s phase departs at 00:02 on 7 October
+  for (auto const m : {24 * 60, 24 * 60 + 1, 24 * 60 + 2, 24 * 60 + 3}) {
+    auto ph = std::vector<std::int32_t>{0, 0, 0, 0, 420};
+    cases.push_back({'P', m, ph, ph, "midnight"});
   }
 
   auto n_checked = 0U, n_mismatch = 0U;
@@ -667,7 +711,7 @@ int run_fixture(fault const f) {
               day.time_since_epoch())} +
               i32_minutes{c.minute_},
           6U, duration_t{240}, arr);
-    for (auto const to : {'A', 'B', 'C', 'D', 'E'}) {
+    for (auto const to : {'A', 'B', 'C', 'D', 'E', 'P', 'Q'}) {
       if (to == c.from_) {
         continue;
       }
@@ -703,7 +747,8 @@ int run_fixture(fault const f) {
             << (f == fault::kNone     ? "none"
                 : f == fault::kReuse  ? "reuse"
                 : f == fault::kMinute ? "minute"
-                                      : "floor")
+            : f == fault::kFloor  ? "floor"
+                                  : "routedays")
             << " cases=" << cases.size() << " checked=" << n_checked
             << " reached_in_reference=" << n_reached
             << " mismatches=" << n_mismatch
@@ -837,6 +882,12 @@ int run_feed(args_t const& a) {
     auto rt = retimer{tt_mark, fd_mark};
     auto rng = std::mt19937_64{a.seed_};
     auto shift = std::vector<std::int32_t>(fd_mark.entries_.size(), 0);
+    rt.shift_minutes(shift);  // zero shift: the baseline must be 0
+    auto bad_zero = 0U;
+    for (auto const& [rt_idx, _] : entries_of) {
+      bad_zero += route_order_ok(tt_mark, rt_idx) ? 0U : 1U;
+    }
+    std::cout << "STOCK_RETIME_ZERO_SHIFT bad_routes=" << bad_zero << "\n";
     auto bad_total = 0U, bad_max = 0U;
     for (auto i = 0U; i != a.retime_checks_; ++i) {
       for (auto const [ei, e] : utl::enumerate(fd_mark.entries_)) {
@@ -861,6 +912,7 @@ int run_feed(args_t const& a) {
   // Draws timetable: retime with second phases, check every frequency
   // route's event order (expected 0 by construction).
   auto rt = retimer{tt_draw, fd_draw};
+  std::cout << "ROUTE_DAYS_WIDENED " << widen_route_days(tt_draw, fd_draw) << "\n";
   auto freq_routes = std::vector<route_idx_t>{};
   {
     auto seen = std::vector<bool>(tt_draw.n_routes(), false);
