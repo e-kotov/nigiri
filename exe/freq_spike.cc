@@ -40,6 +40,9 @@
 
 #include "date/date.h"
 
+#include "fmt/format.h"
+#include "fmt/ranges.h"
+
 #include "utl/enumerate.h"
 #include "utl/progress_tracker.h"
 #include "utl/verify.h"
@@ -297,6 +300,103 @@ timetable load_gtfs(loader::dir const& d,
       interval<date::sys_days>{from, from + date::days{n_days}});
 }
 
+// ---------------------------------------------------------------- canonical
+// Canonical text of a timetable's content, independent of the order in which
+// the loader numbered routes and transports (tt.bin itself is not
+// reproducible between two runs of one binary). One sorted line per
+// location, footpath, transport and route. Covered: location ids,
+// coordinates, parents, transfer times, profile-0 footpaths; per transport
+// its trip ids, class, traffic days, first-departure offset, stop sequence
+// with in/out flags and every event time; per route its stop sequence and
+// member transports.
+void canon_dump(timetable const& tt, std::string const& path) {
+  auto lines = std::vector<std::string>{};
+  auto const id = [&](location_idx_t const l) {
+    return l == location_idx_t::invalid()
+               ? std::string{"-"}
+               : std::string{tt.locations_.ids_[l].view()};
+  };
+  for (auto li = 0U; li != tt.n_locations(); ++li) {
+    auto const l = location_idx_t{li};
+    auto const c = tt.locations_.coordinates_[l];
+    lines.push_back(fmt::format("L|{}|{:.7f}|{:.7f}|{}|{}", id(l), c.lat_,
+                                c.lng_, id(tt.locations_.parents_[l]),
+                                static_cast<int>(
+                                    tt.locations_.transfer_time_[l].count())));
+    for (auto const& fp : tt.locations_.footpaths_out_[0][l]) {
+      lines.push_back(fmt::format("F|{}|{}|{}", id(l), id(fp.target()),
+                                  fp.duration().count()));
+    }
+  }
+  auto const transport_key = [&](transport_idx_t const t) {
+    auto trips = std::vector<std::string>{};
+    for (auto const m : tt.transport_to_trip_section_[t]) {
+      for (auto const trp : tt.merged_trips_[m]) {
+        trips.emplace_back(tt.trip_id_strings_[trp].view());
+      }
+    }
+    trips.erase(std::unique(begin(trips), end(trips)), end(trips));
+    return fmt::format("{}@{}", fmt::join(trips, "+"),
+                       tt.transport_first_dep_[t].count());
+  };
+  for (auto ti = 0U; ti != tt.transport_route_.size(); ++ti) {
+    auto const t = transport_idx_t{ti};
+    auto const r_idx = tt.transport_route_[t];
+    auto const seq = tt.route_location_seq_[r_idx];
+    auto days = std::string{};
+    auto const& bf = tt.bitfields_[tt.transport_traffic_days_[t]];
+    for (auto d = 0U; d != kMaxDays; ++d) {
+      if (bf.test(d)) {
+        days += fmt::format("{},", d);
+      }
+    }
+    auto ev = std::string{};
+    for (auto i = 0U; i != seq.size(); ++i) {
+      auto const stp = stop{seq[i]};
+      ev += fmt::format("{}:{}{}:", id(stp.location_idx()),
+                        stp.in_allowed() ? 'i' : '-',
+                        stp.out_allowed() ? 'o' : '-');
+      if (i != 0U) {
+        ev += fmt::format("a{}", tt.event_mam(t, static_cast<stop_idx_t>(i),
+                                              event_type::kArr)
+                                     .count());
+      }
+      if (i + 1U != seq.size()) {
+        ev += fmt::format("d{}", tt.event_mam(t, static_cast<stop_idx_t>(i),
+                                              event_type::kDep)
+                                     .count());
+      }
+      ev += ";";
+    }
+    lines.push_back(fmt::format(
+        "T|{}|{}|{}|{}|{}", transport_key(t),
+        static_cast<int>(tt.route_clasz_[r_idx]),
+        tt.transport_first_dep_offset_[t].value(), days, ev));
+  }
+  for (auto ri = 0U; ri != tt.n_routes(); ++ri) {
+    auto const r_idx = route_idx_t{ri};
+    auto members = std::vector<std::string>{};
+    for (auto const t : tt.route_transport_ranges_[r_idx]) {
+      members.push_back(transport_key(t));
+    }
+    std::sort(begin(members), end(members));
+    auto seq = std::string{};
+    for (auto const s : tt.route_location_seq_[r_idx]) {
+      seq += id(stop{s}.location_idx()) + ",";
+    }
+    lines.push_back(fmt::format("R|{}|{}", seq, fmt::join(members, ",")));
+  }
+  std::sort(begin(lines), end(lines));
+  auto out = std::ofstream{path};
+  for (auto const& x : lines) {
+    out << x << "\n";
+  }
+  std::cout << "CANON " << path << " lines=" << lines.size()
+            << " locations=" << tt.n_locations()
+            << " transports=" << tt.transport_route_.size()
+            << " routes=" << tt.n_routes() << "\n";
+}
+
 // ---------------------------------------------------------------- fixture
 constexpr auto kFixture = R"(
 # agency.txt
@@ -464,12 +564,22 @@ int run_fixture(fault const f) {
         std::cout << " t" << t << "(e" << (it == end(vehicle_of) ? -1 : static_cast<int>(it->second.first))
                   << ",k" << (it == end(vehicle_of) ? -1 : static_cast<int>(it->second.second))
                   << ",dep" << tt.transport_first_dep_[t].count()
+                  << ",bf" << tt.transport_traffic_days_[t]
+                  << ",n" << tt.bitfields_[tt.transport_traffic_days_[t]].count()
                   << ",act" << tt.is_transport_active(t, day) << ")";
       }
       std::cout << "\n";
     }
   };
   auto n_order_bad = 0U;
+  std::cout << "BITFIELDS n=" << tt.bitfields_.size() << " empty_idx=" << rt.empty_ << "\n";
+  {
+    auto const day_idx = day_idx_t{static_cast<day_idx_t::value_t>(
+        (date::sys_days{date::year{2026} / 10 / 6} - tt.internal_interval_days().from_).count())};
+    std::cout << "AT_LOAD\n";
+    rt.restore();
+    dump_routes(day_idx);
+  }
   auto ids = location_ids(tt);
   auto const day = date::sys_days{date::year{2026} / 10 / 6};
   auto arr = std::vector<std::int32_t>{};
@@ -610,6 +720,8 @@ int run_feed(args_t const& a) {
   tt_off.write(a.out_ + "/tt-off.bin");
   tt_mark.write(a.out_ + "/tt-marker.bin");
   tt_draw.write(a.out_ + "/tt-draws.bin");
+  canon_dump(tt_off, a.out_ + "/canon-off.txt");
+  canon_dump(tt_mark, a.out_ + "/canon-marker.txt");
 
   auto const sum = [](auto const& v, auto f) {
     return std::accumulate(begin(v), end(v), std::uint64_t{0U},
@@ -776,6 +888,7 @@ int run_feed(args_t const& a) {
   auto arr = std::vector<std::int32_t>{};
   auto phase = std::vector<std::int32_t>(fd_draw.entries_.size(), 0);
   auto ms_off = 0.0, ms_phase = 0.0, ms_retime = 0.0, ms_search = 0.0;
+  auto ms_draw0 = 0.0;  // draws timetable at phase 0 (route split, no retiming)
   auto n_off = 0U, n_iter = 0U;
   // sensitivity: per (origin, minute) stops reached in every draw whose
   // arrival differs between draws; mean travel time over common stops
@@ -807,6 +920,10 @@ int run_feed(args_t const& a) {
         ms_search += ms_since(ts);
         ++n_iter;
       }
+      rt.restore();
+      auto const t0d = clk::now();
+      s_draw.run(o, start, 6U, duration_t{120}, arr);
+      ms_draw0 += ms_since(t0d);
       // compare by stop id: the two timetables index locations alike only
       // if the loader registered them in the same order (checked here)
       for (auto l = 0U; l != tt_draw.n_locations(); ++l) {
@@ -841,6 +958,7 @@ int run_feed(args_t const& a) {
             << " phase_ms_per_iter=" << ms_phase / std::max(1U, n_iter)
             << " retime_ms_per_iter=" << ms_retime / std::max(1U, n_iter)
             << " search_ms_per_iter=" << ms_search / std::max(1U, n_iter)
+            << " draws_tt_phase0_ms_per_search=" << ms_draw0 / std::max(1U, n_off)
             << "\n";
   std::cout << "SENSITIVITY stop_cells_reached_all_draws=" << n_stop_cells
             << " varying_between_draws=" << n_varying << " ("
@@ -874,6 +992,11 @@ int main(int ac, char** av) {
   try {
     if (args[0] == "fixture") {
       return run_fixture(parse_fault(get("--fault").value_or("none")));
+    }
+    if (args[0] == "canon") {
+      auto const tt = timetable::read(get("--tt").value());
+      canon_dump(*tt, get("--out").value());
+      return 0;
     }
     if (args[0] == "feed") {
       auto a = args_t{};
